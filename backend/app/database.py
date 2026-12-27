@@ -5,6 +5,7 @@ from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 # Load environment variables
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -36,3 +37,10 @@ DATABASE_URL = (
 
 # Create SQLAlchemy engine
 engine = create_engine(DATABASE_URL)
+
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine
+)
