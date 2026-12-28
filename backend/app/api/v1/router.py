@@ -9,6 +9,8 @@ from app.api.v1.endpoints import (
     tasks,
     planner,
     executions,
+    reputation,
+    security,
 )
 
 
@@ -50,4 +52,16 @@ api_router.include_router(
     executions.router,
     prefix="/executions",
     tags=["Executions"],
+)
+
+api_router.include_router(
+    reputation.router,
+    prefix="/reputation",
+    tags=["Reputation"],
+)
+
+api_router.include_router(
+    security.router,
+    prefix="/security",
+    tags=["Security"],
 )

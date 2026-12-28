@@ -3,14 +3,17 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from threading import Event, Thread
+from typing import Any, Callable
 from uuid import uuid4
 
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session, joinedload, selectinload, sessionmaker
 
 from app.core.config import settings
 from app.models.agent import Agent, AgentStatus
+from app.models.agent_outcome import AgentOutcome
 from app.models.execution import (
     ExecutionRun,
     ExecutionStatus,
@@ -46,6 +49,12 @@ from app.services.execution_lifecycle import (
     transition_execution,
     transition_execution_step,
 )
+from app.services.agent_identity import agent_identity_integrity_is_valid
+from app.services.reputation import (
+    evidence_digest,
+    refresh_agent_reputation,
+)
+from app.services.security_events import record_security_event
 from app.schemas.planner import effective_step_dependencies
 
 
@@ -92,9 +101,23 @@ class ExecutionService:
         executor: AgentExecutor | None = None,
         max_parallel_steps: int | None = None,
         max_attempts: int | None = None,
+        worker_id: str | None = None,
+        session_factory: Callable[[], Session] | None = None,
+        lease_seconds: int | None = None,
     ):
         self.db = db
         self.executor = executor or build_agent_executor()
+        self.worker_id = worker_id
+        self.session_factory = session_factory or sessionmaker(
+            bind=db.get_bind(),
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        self.lease_seconds = (
+            settings.agent_execution_lease_seconds
+            if lease_seconds is None
+            else lease_seconds
+        )
         self.max_parallel_steps = (
             settings.agent_execution_max_parallel_steps
             if max_parallel_steps is None
@@ -109,6 +132,107 @@ class ExecutionService:
             raise ValueError("max_parallel_steps must be at least one.")
         if self.max_attempts < 1:
             raise ValueError("max_attempts must be at least one.")
+        if self.lease_seconds < 3:
+            raise ValueError("lease_seconds must be at least three.")
+
+    @staticmethod
+    def _utc(value: datetime) -> datetime:
+        return (
+            value.replace(tzinfo=timezone.utc)
+            if value.tzinfo is None
+            else value.astimezone(timezone.utc)
+        )
+
+    def _owns_lease(self, run: ExecutionRun) -> bool:
+        if self.worker_id is None:
+            return True
+        return (
+            run.worker_id == self.worker_id
+            and run.lease_expires_at is not None
+            and self._utc(run.lease_expires_at)
+            > datetime.now(timezone.utc)
+        )
+
+    def _heartbeat_loop(
+        self,
+        execution_id: int,
+        worker_id: str,
+        stop: Event,
+    ) -> None:
+        interval = max(1.0, self.lease_seconds / 3)
+        while not stop.wait(interval):
+            db = self.session_factory()
+            now = datetime.now(timezone.utc)
+            expires_at = now + timedelta(seconds=self.lease_seconds)
+            try:
+                updated = (
+                    db.query(ExecutionRun)
+                    .filter(
+                        ExecutionRun.id == execution_id,
+                        ExecutionRun.worker_id == worker_id,
+                        ExecutionRun.status.in_([
+                            ExecutionStatus.PENDING,
+                            ExecutionStatus.RUNNING,
+                        ]),
+                    )
+                    .update(
+                        {
+                            ExecutionRun.heartbeat_at: now,
+                            ExecutionRun.lease_expires_at: expires_at,
+                        },
+                        synchronize_session=False,
+                    )
+                )
+                if updated != 1:
+                    db.rollback()
+                    return
+                (
+                    db.query(ExecutionStep)
+                    .filter(
+                        ExecutionStep.execution_id == execution_id,
+                        ExecutionStep.status == ExecutionStepStatus.RUNNING,
+                    )
+                    .update(
+                        {ExecutionStep.lease_expires_at: expires_at},
+                        synchronize_session=False,
+                    )
+                )
+                db.commit()
+            except Exception as error:
+                db.rollback()
+                _log_execution_event(
+                    logging.WARNING,
+                    "execution_heartbeat_failed",
+                    "Execution worker heartbeat failed",
+                    execution_id=execution_id,
+                    worker_id=worker_id,
+                    error_type=type(error).__name__,
+                )
+            finally:
+                db.close()
+
+    def _run_with_heartbeat(
+        self,
+        execution_id: int,
+        callback: Callable[[], None],
+    ) -> None:
+        if self.worker_id is None:
+            callback()
+            return
+
+        stop = Event()
+        heartbeat = Thread(
+            target=self._heartbeat_loop,
+            args=(execution_id, self.worker_id, stop),
+            name=f"execution-heartbeat-{execution_id}",
+            daemon=True,
+        )
+        heartbeat.start()
+        try:
+            callback()
+        finally:
+            stop.set()
+            heartbeat.join(timeout=min(2.0, self.lease_seconds / 2))
 
     def create_execution(
         self,
@@ -222,20 +346,29 @@ class ExecutionService:
         return self.get_execution(run.id, owner_id)
 
     def run_next_pending_execution(self) -> bool:
-        run = (
-            self.db.query(ExecutionRun)
-            .filter(ExecutionRun.status == ExecutionStatus.PENDING)
-            .order_by(ExecutionRun.created_at, ExecutionRun.id)
-            .with_for_update(skip_locked=True)
-            .first()
-        )
-        if run is None:
-            return False
+        if self.worker_id is None:
+            run = (
+                self.db.query(ExecutionRun)
+                .filter(ExecutionRun.status == ExecutionStatus.PENDING)
+                .order_by(ExecutionRun.created_at, ExecutionRun.id)
+                .with_for_update(skip_locked=True)
+                .first()
+            )
+            if run is None:
+                return False
+            execution_id = run.id
+            owner_id = run.owner_id
+        else:
+            claimed = self._claim_pending_execution()
+            if claimed is None:
+                return False
+            execution_id, owner_id = claimed
 
-        execution_id = run.id
-        owner_id = run.owner_id
         try:
-            self.run_execution(execution_id, owner_id)
+            self._run_with_heartbeat(
+                execution_id,
+                lambda: self.run_execution(execution_id, owner_id),
+            )
         except (ExecutionConflictError, LookupError, PermissionError) as error:
             self._fail_pending_execution(
                 execution_id,
@@ -243,6 +376,380 @@ class ExecutionService:
                 str(error),
             )
         return True
+
+    def _claim_pending_execution(self) -> tuple[int, int] | None:
+        if self.worker_id is None:
+            raise ValueError("A worker ID is required to claim executions.")
+
+        for _ in range(5):
+            now = datetime.now(timezone.utc)
+            run = (
+                self.db.query(ExecutionRun)
+                .filter(
+                    ExecutionRun.status == ExecutionStatus.PENDING,
+                    or_(
+                        ExecutionRun.lease_expires_at.is_(None),
+                        ExecutionRun.lease_expires_at <= now,
+                    ),
+                )
+                .order_by(ExecutionRun.created_at, ExecutionRun.id)
+                .with_for_update(skip_locked=True)
+                .first()
+            )
+            if run is None:
+                return None
+
+            expires_at = now + timedelta(seconds=self.lease_seconds)
+            claimed = (
+                self.db.query(ExecutionRun)
+                .filter(
+                    ExecutionRun.id == run.id,
+                    ExecutionRun.status == ExecutionStatus.PENDING,
+                    or_(
+                        ExecutionRun.lease_expires_at.is_(None),
+                        ExecutionRun.lease_expires_at <= now,
+                    ),
+                )
+                .update(
+                    {
+                        ExecutionRun.worker_id: self.worker_id,
+                        ExecutionRun.heartbeat_at: now,
+                        ExecutionRun.lease_expires_at: expires_at,
+                    },
+                    synchronize_session="fetch",
+                )
+            )
+            if claimed == 1:
+                execution_id = run.id
+                owner_id = run.owner_id
+                self.db.commit()
+                _log_execution_event(
+                    logging.INFO,
+                    "execution_lease_claimed",
+                    "Worker claimed an execution lease",
+                    execution_id=execution_id,
+                    worker_id=self.worker_id,
+                    lease_expires_at=expires_at.isoformat(),
+                )
+                return execution_id, owner_id
+            self.db.rollback()
+        return None
+
+    def _claim_specific_pending_execution(
+        self,
+        execution_id: int,
+    ) -> int | None:
+        if self.worker_id is None:
+            raise ValueError("A worker ID is required to claim executions.")
+        now = datetime.now(timezone.utc)
+        run = (
+            self.db.query(ExecutionRun)
+            .filter(
+                ExecutionRun.id == execution_id,
+                ExecutionRun.status == ExecutionStatus.PENDING,
+                or_(
+                    ExecutionRun.lease_expires_at.is_(None),
+                    ExecutionRun.lease_expires_at <= now,
+                ),
+            )
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            return None
+        expires_at = now + timedelta(seconds=self.lease_seconds)
+        claimed = (
+            self.db.query(ExecutionRun)
+            .filter(
+                ExecutionRun.id == execution_id,
+                ExecutionRun.status == ExecutionStatus.PENDING,
+                or_(
+                    ExecutionRun.lease_expires_at.is_(None),
+                    ExecutionRun.lease_expires_at <= now,
+                ),
+            )
+            .update(
+                {
+                    ExecutionRun.worker_id: self.worker_id,
+                    ExecutionRun.heartbeat_at: now,
+                    ExecutionRun.lease_expires_at: expires_at,
+                },
+                synchronize_session="fetch",
+            )
+        )
+        owner_id = run.owner_id
+        if claimed != 1:
+            self.db.rollback()
+            return None
+        self.db.commit()
+        _log_execution_event(
+            logging.INFO,
+            "execution_lease_claimed",
+            "Worker claimed an execution lease",
+            execution_id=execution_id,
+            worker_id=self.worker_id,
+            lease_expires_at=expires_at.isoformat(),
+        )
+        return owner_id
+
+    def _stale_run_condition(
+        self,
+        now: datetime,
+        cutoff: datetime,
+    ):
+        stale_active_step = (
+            self.db.query(ExecutionStep.id)
+            .filter(
+                ExecutionStep.execution_id == ExecutionRun.id,
+                ExecutionStep.status == ExecutionStepStatus.RUNNING,
+                or_(
+                    ExecutionStep.lease_expires_at <= now,
+                    and_(
+                        ExecutionStep.lease_expires_at.is_(None),
+                        or_(
+                            ExecutionStep.started_at <= cutoff,
+                            and_(
+                                ExecutionStep.started_at.is_(None),
+                                ExecutionStep.updated_at <= cutoff,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            .exists()
+        )
+        return or_(
+            ExecutionRun.lease_expires_at <= now,
+            stale_active_step,
+            and_(
+                ExecutionRun.lease_expires_at.is_(None),
+                or_(
+                    ExecutionRun.started_at <= cutoff,
+                    and_(
+                        ExecutionRun.started_at.is_(None),
+                        ExecutionRun.created_at <= cutoff,
+                    ),
+                    stale_active_step,
+                ),
+            ),
+        )
+
+    def _step_lease_expired(
+        self,
+        step: ExecutionStep,
+        now: datetime,
+        cutoff: datetime,
+    ) -> bool:
+        if step.lease_expires_at is not None:
+            return self._utc(step.lease_expires_at) <= now
+        last_active = step.started_at or step.updated_at or step.created_at
+        return self._utc(last_active) <= cutoff
+
+    def recover_stale_executions(
+        self,
+        *,
+        limit: int = 10,
+        execution_id: int | None = None,
+    ) -> int:
+        if self.worker_id is None:
+            raise ValueError("A worker ID is required for stale recovery.")
+        if limit < 1:
+            return 0
+
+        recovered_count = 0
+        skipped_run_ids: set[int] = set()
+        while recovered_count < limit:
+            now = datetime.now(timezone.utc)
+            cutoff = now - timedelta(seconds=self.lease_seconds)
+            query = self.db.query(ExecutionRun).filter(
+                ExecutionRun.status == ExecutionStatus.RUNNING,
+                self._stale_run_condition(now, cutoff),
+            )
+            if skipped_run_ids:
+                query = query.filter(
+                    ExecutionRun.id.not_in(skipped_run_ids)
+                )
+            if execution_id is not None:
+                query = query.filter(ExecutionRun.id == execution_id)
+            run = (
+                query.order_by(ExecutionRun.started_at, ExecutionRun.id)
+                .with_for_update(skip_locked=True)
+                .first()
+            )
+            if run is None:
+                break
+
+            active_steps = (
+                self.db.query(ExecutionStep)
+                .filter(
+                    ExecutionStep.execution_id == run.id,
+                    ExecutionStep.status == ExecutionStepStatus.RUNNING,
+                )
+                .with_for_update()
+                .all()
+            )
+            if any(
+                not self._step_lease_expired(step, now, cutoff)
+                for step in active_steps
+            ):
+                self.db.rollback()
+                skipped_run_ids.add(run.id)
+                continue
+
+            previous_worker_id = run.worker_id
+            expires_at = now + timedelta(seconds=self.lease_seconds)
+            claim_query = self.db.query(ExecutionRun).filter(
+                ExecutionRun.id == run.id,
+                ExecutionRun.status == ExecutionStatus.RUNNING,
+                self._stale_run_condition(now, cutoff),
+            )
+            if previous_worker_id is None:
+                claim_query = claim_query.filter(
+                    ExecutionRun.worker_id.is_(None)
+                )
+            else:
+                claim_query = claim_query.filter(
+                    ExecutionRun.worker_id == previous_worker_id
+                )
+            claimed = claim_query.update(
+                {
+                    ExecutionRun.worker_id: self.worker_id,
+                    ExecutionRun.heartbeat_at: now,
+                    ExecutionRun.lease_expires_at: expires_at,
+                },
+                synchronize_session="fetch",
+            )
+            if claimed != 1:
+                self.db.rollback()
+                skipped_run_ids.add(run.id)
+                continue
+
+            claimed_execution_id = run.id
+            claimed_owner_id = run.owner_id
+            self.db.commit()
+            _log_execution_event(
+                logging.WARNING,
+                "execution_stale_lease_claimed",
+                "Worker claimed an expired execution lease",
+                execution_id=claimed_execution_id,
+                previous_worker_id=previous_worker_id,
+                worker_id=self.worker_id,
+            )
+            self._run_with_heartbeat(
+                claimed_execution_id,
+                lambda: self._recover_claimed_execution(
+                    claimed_execution_id,
+                    claimed_owner_id,
+                ),
+            )
+            recovered_count += 1
+            if execution_id is not None:
+                break
+        return recovered_count
+
+    def _recover_claimed_execution(
+        self,
+        execution_id: int,
+        owner_id: int,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        retried_steps: list[int] = []
+        unknown_steps: list[int] = []
+        try:
+            run = (
+                self.db.query(ExecutionRun)
+                .filter(
+                    ExecutionRun.id == execution_id,
+                    ExecutionRun.owner_id == owner_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if run is None:
+                raise ExecutionNotFoundError("Execution not found.")
+            if (
+                run.status != ExecutionStatus.RUNNING
+                or not self._owns_lease(run)
+            ):
+                self.db.rollback()
+                return
+
+            steps = (
+                self.db.query(ExecutionStep)
+                .filter(
+                    ExecutionStep.execution_id == execution_id,
+                    ExecutionStep.status == ExecutionStepStatus.RUNNING,
+                )
+                .with_for_update()
+                .all()
+            )
+            for step in steps:
+                retry_safe = self.executor.is_operation_retry_safe(
+                    step.runtime_operation
+                )
+                if retry_safe and step.attempt_count < self.max_attempts:
+                    transition_execution_step(
+                        step,
+                        ExecutionStepStatus.FAILED,
+                    )
+                    transition_execution_step(
+                        step,
+                        ExecutionStepStatus.PENDING,
+                        retry=True,
+                    )
+                    step.error_details = None
+                    step.completed_at = None
+                    step.output = None
+                    step.outcome_unknown = False
+                    retried_steps.append(step.id)
+                else:
+                    transition_execution_step(
+                        step,
+                        ExecutionStepStatus.FAILED,
+                    )
+                    if retry_safe:
+                        step.error_details = (
+                            "Worker lease expired; the safe operation was "
+                            "not retried because the attempt limit was "
+                            "reached."
+                        )
+                        step.outcome_unknown = False
+                    else:
+                        step.error_details = (
+                            "Worker lease expired during an operation whose "
+                            "external outcome is unknown. The operation was "
+                            "not retried."
+                        )
+                        step.outcome_unknown = True
+                        unknown_steps.append(step.id)
+                    step.completed_at = now
+                    step.output = None
+                step.lease_expires_at = None
+
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        for step_id in unknown_steps:
+            _log_execution_event(
+                logging.ERROR,
+                "execution_step_outcome_unknown",
+                "Stale external operation was not replayed",
+                execution_id=execution_id,
+                execution_step_id=step_id,
+                worker_id=self.worker_id,
+            )
+        _log_execution_event(
+            logging.WARNING,
+            "execution_stale_recovered",
+            "Stale execution recovery completed",
+            execution_id=execution_id,
+            worker_id=self.worker_id,
+            retried_step_ids=retried_steps,
+            unknown_outcome_step_ids=unknown_steps,
+        )
+        self._run_pending_steps(execution_id, owner_id)
 
     def _fail_pending_execution(
         self,
@@ -278,6 +785,14 @@ class ExecutionService:
                 task is None
                 or run is None
                 or run.status != ExecutionStatus.PENDING
+                or not self._owns_lease(run)
+                or (
+                    self.worker_id is None
+                    and run.worker_id is not None
+                    and run.lease_expires_at is not None
+                    and self._utc(run.lease_expires_at)
+                    > datetime.now(timezone.utc)
+                )
             ):
                 return
 
@@ -296,9 +811,12 @@ class ExecutionService:
                     )
                     step.error_details = message
                     step.completed_at = now
+                step.lease_expires_at = None
 
             transition_execution(run, ExecutionStatus.FAILED)
             run.completed_at = now
+            run.worker_id = None
+            run.lease_expires_at = None
             task.status = TaskStatus.FAILED
             task.completed_at = now
             self.db.commit()
@@ -316,6 +834,35 @@ class ExecutionService:
         )
 
     def run_execution(self, execution_id: int, owner_id: int) -> None:
+        if self.worker_id is not None:
+            self._begin_execution(execution_id, owner_id)
+            self._run_pending_steps(execution_id, owner_id)
+            return
+
+        self.worker_id = f"sync-{uuid4().hex}"
+        try:
+            claimed_owner_id = self._claim_specific_pending_execution(
+                execution_id
+            )
+            if claimed_owner_id != owner_id:
+                raise ExecutionConflictError(
+                    "The execution could not be claimed by this worker."
+                )
+            self._run_with_heartbeat(
+                execution_id,
+                lambda: self._run_claimed_pending_execution(
+                    execution_id,
+                    owner_id,
+                ),
+            )
+        finally:
+            self.worker_id = None
+
+    def _run_claimed_pending_execution(
+        self,
+        execution_id: int,
+        owner_id: int,
+    ) -> None:
         self._begin_execution(execution_id, owner_id)
         self._run_pending_steps(execution_id, owner_id)
 
@@ -398,7 +945,7 @@ class ExecutionService:
         execution_id: int,
         owner_id: int,
     ) -> ExecutionRun:
-        run_ref = (
+        run = (
             self.db.query(ExecutionRun)
             .filter(
                 ExecutionRun.id == execution_id,
@@ -406,95 +953,29 @@ class ExecutionService:
             )
             .first()
         )
-        if run_ref is None:
+        if run is None:
             raise ExecutionNotFoundError("Execution not found.")
+        if run.status != ExecutionStatus.RUNNING:
+            raise ExecutionConflictError(
+                "Only running executions can be recovered."
+            )
 
+        original_worker_id = self.worker_id
+        if self.worker_id is None:
+            self.worker_id = f"manual-recovery-{uuid4().hex}"
         try:
-            task = (
-                self.db.query(Task)
-                .filter(Task.id == run_ref.task_id)
-                .with_for_update()
-                .first()
+            recovered = self.recover_stale_executions(
+                limit=1,
+                execution_id=execution_id,
             )
-            run = (
-                self.db.query(ExecutionRun)
-                .filter(ExecutionRun.id == execution_id)
-                .with_for_update()
-                .first()
+        finally:
+            self.worker_id = original_worker_id
+
+        if recovered == 0:
+            raise ExecutionConflictError(
+                "The execution still has a valid worker lease and cannot "
+                "be recovered."
             )
-            if task is None or run is None:
-                raise ExecutionNotFoundError("Execution not found.")
-            if run.status != ExecutionStatus.RUNNING:
-                raise ExecutionConflictError(
-                    "Only running executions can be recovered."
-                )
-
-            active_steps = (
-                self.db.query(ExecutionStep)
-                .filter(
-                    ExecutionStep.execution_id == execution_id,
-                    ExecutionStep.status == ExecutionStepStatus.RUNNING,
-                )
-                .with_for_update()
-                .all()
-            )
-            if active_steps:
-                starts = [
-                    step.started_at
-                    for step in active_steps
-                    if step.started_at is not None
-                ]
-                if not starts:
-                    raise ExecutionConflictError(
-                        "A running step is missing its start timestamp."
-                    )
-                starts = [
-                    start.replace(tzinfo=timezone.utc)
-                    if start.tzinfo is None
-                    else start
-                    for start in starts
-                ]
-                latest_start = max(starts)
-                recovery_after = (
-                    settings.agent_runtime_timeout_seconds
-                    * self.max_attempts
-                    + 2 * self.max_attempts
-                    + 5
-                )
-                elapsed = (
-                    datetime.now(timezone.utc) - latest_start
-                ).total_seconds()
-                if elapsed < recovery_after:
-                    raise ExecutionConflictError(
-                        "The active agent call has not exceeded its "
-                        "recovery timeout."
-                    )
-
-                now = datetime.now(timezone.utc)
-                for step in active_steps:
-                    transition_execution_step(
-                        step,
-                        ExecutionStepStatus.FAILED,
-                    )
-                    step.error_details = (
-                        "Execution recovery found an unrecorded agent "
-                        "result; the external operation outcome is unknown."
-                    )
-                    step.completed_at = now
-
-            self.db.commit()
-        except Exception:
-            self.db.rollback()
-            raise
-
-        _log_execution_event(
-            logging.INFO,
-            "execution_recovered",
-            "Execution recovery completed",
-            execution_id=execution_id,
-            owner_id=owner_id,
-        )
-        self._run_pending_steps(execution_id, owner_id)
         return self.get_execution(execution_id, owner_id)
 
     def retry_failed_step(
@@ -503,6 +984,8 @@ class ExecutionService:
         step_id: int,
         owner_id: int,
     ) -> ExecutionRun:
+        original_worker_id = self.worker_id
+        retry_worker_id = self.worker_id or f"sync-{uuid4().hex}"
         try:
             run_ref = (
                 self.db.query(ExecutionRun)
@@ -559,6 +1042,16 @@ class ExecutionService:
             if target.error_details == DEPENDENCY_FAILURE:
                 raise ExecutionConflictError(
                     "Retry the failed prerequisite step first."
+                )
+            if (
+                target.outcome_unknown
+                and not self.executor.is_operation_retry_safe(
+                    target.runtime_operation
+                )
+            ):
+                raise ExecutionConflictError(
+                    "The external operation outcome is unknown; reconcile "
+                    "its effects before retrying."
                 )
             if target.attempt_count >= self.max_attempts:
                 raise ExecutionConflictError(
@@ -620,6 +1113,8 @@ class ExecutionService:
                 step.error_details = None
                 step.duration_ms = None
                 step.completed_at = None
+                step.lease_expires_at = None
+                step.outcome_unknown = False
 
             task.status = TaskStatus.IN_PROGRESS
             task.completed_at = None
@@ -629,6 +1124,12 @@ class ExecutionService:
                 retry=True,
             )
             run.completed_at = None
+            now = datetime.now(timezone.utc)
+            run.worker_id = retry_worker_id
+            run.heartbeat_at = now
+            run.lease_expires_at = now + timedelta(
+                seconds=self.lease_seconds
+            )
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -642,7 +1143,14 @@ class ExecutionService:
             execution_step_id=step_id,
             owner_id=owner_id,
         )
-        self._run_pending_steps(execution_id, owner_id)
+        self.worker_id = retry_worker_id
+        try:
+            self._run_with_heartbeat(
+                execution_id,
+                lambda: self._run_pending_steps(execution_id, owner_id),
+            )
+        finally:
+            self.worker_id = original_worker_id
         return self.get_execution(execution_id, owner_id)
 
     def _get_or_create_task(
@@ -719,8 +1227,24 @@ class ExecutionService:
         for item in allocation.allocations:
             agent = agent_by_id.get(item.agent_id)
             if agent is None or agent.status != AgentStatus.ACTIVE:
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id if agent is not None else None,
+                    event_type="execution_agent_unavailable",
+                    details={"attempted_agent_id": item.agent_id},
+                )
                 raise ExecutionConflictError(
                     "An allocated agent is unavailable or not owned by you."
+                )
+            if not agent_identity_integrity_is_valid(agent):
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_identity_integrity_failure",
+                    details={"source": "execution_allocation"},
+                )
+                raise ExecutionConflictError(
+                    f"Agent {agent.id} has an invalid registered identity."
                 )
             capabilities = {
                 capability.capability
@@ -730,16 +1254,36 @@ class ExecutionService:
                 permission.permission
                 for permission in agent.permissions
             }
-            if not set(item.step.required_capabilities).issubset(
-                capabilities
-            ):
+            missing_capabilities = (
+                set(item.step.required_capabilities) - capabilities
+            )
+            if missing_capabilities:
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_capability_claim_mismatch",
+                    details={
+                        "step_number": item.step.step_number,
+                        "missing_capabilities": sorted(missing_capabilities),
+                    },
+                )
                 raise ExecutionConflictError(
                     f"Agent {agent.id} no longer satisfies the step's "
                     "capability requirements."
                 )
-            if not set(item.step.required_permissions).issubset(
-                permissions
-            ):
+            missing_permissions = (
+                set(item.step.required_permissions) - permissions
+            )
+            if missing_permissions:
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_permission_validation_failure",
+                    details={
+                        "step_number": item.step.step_number,
+                        "missing_permissions": sorted(missing_permissions),
+                    },
+                )
                 raise ExecutionConflictError(
                     f"Agent {agent.id} no longer satisfies the step's "
                     "permission requirements."
@@ -791,6 +1335,25 @@ class ExecutionService:
 
         return assignments
 
+    def _record_agent_security_event(
+        self,
+        *,
+        owner_id: int,
+        agent_id: int | None,
+        event_type: str,
+        details: dict[str, Any],
+    ) -> None:
+        self.db.rollback()
+        record_security_event(
+            self.db,
+            event_type=event_type,
+            severity="warning",
+            actor_user_id=owner_id,
+            agent_id=agent_id,
+            details=details,
+        )
+        self.db.commit()
+
     def _begin_execution(
         self,
         execution_id: int,
@@ -825,6 +1388,10 @@ class ExecutionService:
             if run.status != ExecutionStatus.PENDING:
                 raise ExecutionConflictError(
                     "Only pending executions can be started."
+                )
+            if not self._owns_lease(run):
+                raise ExecutionConflictError(
+                    "The execution worker lease is no longer valid."
                 )
             if task.status in TERMINAL_TASK_STATUSES:
                 raise ExecutionConflictError(
@@ -895,6 +1462,7 @@ class ExecutionService:
 
             transition_execution(run, ExecutionStatus.RUNNING)
             run.started_at = datetime.now(timezone.utc)
+            run.heartbeat_at = datetime.now(timezone.utc)
             synchronize_task_status(self.db, task.id)
             self.db.commit()
         except Exception:
@@ -926,7 +1494,10 @@ class ExecutionService:
             )
             if run is None:
                 raise ExecutionNotFoundError("Execution not found.")
-            if run.status != ExecutionStatus.RUNNING:
+            if (
+                run.status != ExecutionStatus.RUNNING
+                or not self._owns_lease(run)
+            ):
                 return
 
             steps = (
@@ -1001,8 +1572,22 @@ class ExecutionService:
                 self._finish_execution(execution_id, owner_id)
                 return
 
-            requests: list[tuple[int, AgentExecutionRequest]] = []
+            requests: list[
+                tuple[int, AgentExecutionRequest, int]
+            ] = []
             for step in ready:
+                remaining_attempts = (
+                    self.max_attempts - step.attempt_count
+                )
+                if remaining_attempts <= 0:
+                    self._mark_step_failed(
+                        execution_id,
+                        step.id,
+                        owner_id,
+                        "The configured execution attempt limit has been "
+                        "reached.",
+                    )
+                    continue
                 try:
                     request = self._prepare_step(
                         execution_id=execution_id,
@@ -1010,7 +1595,9 @@ class ExecutionService:
                         owner_id=owner_id,
                     )
                     if request is not None:
-                        requests.append((step.id, request))
+                        requests.append(
+                            (step.id, request, remaining_attempts)
+                        )
                 except AgentExecutionError as error:
                     self._mark_step_failed(
                         execution_id,
@@ -1029,8 +1616,11 @@ class ExecutionService:
             )
             with ThreadPoolExecutor(max_workers=worker_count) as pool:
                 future_to_step = {
-                    pool.submit(self._dispatch, request): (step_id, request)
-                    for step_id, request in requests
+                    pool.submit(self._dispatch, request, attempt_limit): (
+                        step_id,
+                        request,
+                    )
+                    for step_id, request, attempt_limit in requests
                 }
                 for future in as_completed(future_to_step):
                     step_id, _ = future_to_step[future]
@@ -1093,6 +1683,8 @@ class ExecutionService:
                 raise ExecutionNotFoundError("Execution step not found.")
             if run.status != ExecutionStatus.RUNNING:
                 return None
+            if not self._owns_lease(run):
+                return None
             if step.status != ExecutionStepStatus.PENDING:
                 return None
             if task.status in TERMINAL_TASK_STATUSES:
@@ -1108,8 +1700,27 @@ class ExecutionService:
                 or agent.owner_id != owner_id
                 or agent.status != AgentStatus.ACTIVE
             ):
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="execution_agent_authorization_failure",
+                    details={"execution_id": execution_id},
+                )
                 raise AgentExecutionError(
                     "The assigned agent is unavailable or unauthorized."
+                )
+            if not agent_identity_integrity_is_valid(agent):
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_identity_integrity_failure",
+                    details={
+                        "execution_id": execution_id,
+                        "source": "execution_dispatch",
+                    },
+                )
+                raise AgentExecutionError(
+                    "The assigned agent identity is invalid."
                 )
             capabilities = {
                 item.capability for item in agent.capabilities
@@ -1117,12 +1728,38 @@ class ExecutionService:
             permissions = {
                 item.permission for item in agent.permissions
             }
-            if not set(step.required_capabilities).issubset(capabilities):
+            missing_capabilities = (
+                set(step.required_capabilities) - capabilities
+            )
+            if missing_capabilities:
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_capability_claim_mismatch",
+                    details={
+                        "execution_id": execution_id,
+                        "step_number": step.step_number,
+                        "missing_capabilities": sorted(missing_capabilities),
+                    },
+                )
                 raise AgentExecutionError(
                     "The assigned agent no longer has the required "
                     "capabilities."
                 )
-            if not set(step.required_permissions).issubset(permissions):
+            missing_permissions = (
+                set(step.required_permissions) - permissions
+            )
+            if missing_permissions:
+                self._record_agent_security_event(
+                    owner_id=owner_id,
+                    agent_id=agent.id,
+                    event_type="agent_permission_validation_failure",
+                    details={
+                        "execution_id": execution_id,
+                        "step_number": step.step_number,
+                        "missing_permissions": sorted(missing_permissions),
+                    },
+                )
                 raise AgentExecutionError(
                     "The assigned agent no longer has the required "
                     "permissions."
@@ -1168,9 +1805,11 @@ class ExecutionService:
                 ExecutionStepStatus.RUNNING,
             )
             step.started_at = datetime.now(timezone.utc)
+            step.lease_expires_at = run.lease_expires_at
             step.completed_at = None
             step.error_details = None
             step.output = None
+            step.outcome_unknown = False
             step.attempt_count += 1
             self.db.commit()
         except Exception:
@@ -1203,20 +1842,32 @@ class ExecutionService:
     def _dispatch(
         self,
         request: AgentExecutionRequest,
+        attempt_limit: int | None = None,
     ) -> _DispatchOutcome:
         started = time.perf_counter()
         last_error: AgentExecutionError | None = None
-        for attempt in range(1, self.max_attempts + 1):
+        is_retry_safe = self.executor.is_operation_retry_safe(
+            request.runtime_operation
+        )
+        max_attempts = (
+            self.max_attempts if attempt_limit is None else attempt_limit
+        )
+        for attempt in range(1, max_attempts + 1):
             try:
                 result = self.executor.execute(request)
             except AgentExecutionError as error:
                 last_error = error
-                if not error.retryable or attempt == self.max_attempts:
+                if (
+                    not error.retryable
+                    or not is_retry_safe
+                    or attempt == max_attempts
+                ):
                     break
                 time.sleep(min(0.25 * (2 ** (attempt - 1)), 2))
             except Exception as error:
                 last_error = AgentExecutionError(
-                    "The configured agent runtime failed unexpectedly."
+                    "The configured agent runtime failed unexpectedly.",
+                    outcome_unknown=not is_retry_safe,
                 )
                 last_error.__cause__ = error
                 break
@@ -1288,6 +1939,7 @@ class ExecutionService:
                 raise ExecutionNotFoundError("Execution step not found.")
             if (
                 run.status != ExecutionStatus.RUNNING
+                or not self._owns_lease(run)
                 or step.status != ExecutionStepStatus.RUNNING
             ):
                 self.db.rollback()
@@ -1296,6 +1948,7 @@ class ExecutionService:
             step.attempt_count += outcome.attempts - 1
             step.duration_ms = outcome.duration_ms
             step.completed_at = datetime.now(timezone.utc)
+            step.lease_expires_at = None
             if outcome.error is None:
                 transition_execution_step(
                     step,
@@ -1303,6 +1956,7 @@ class ExecutionService:
                 )
                 step.output = outcome.result.output
                 step.error_details = None
+                step.outcome_unknown = False
             else:
                 transition_execution_step(
                     step,
@@ -1310,6 +1964,7 @@ class ExecutionService:
                 )
                 step.output = None
                 step.error_details = str(outcome.error)
+                step.outcome_unknown = outcome.error.outcome_unknown
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -1388,6 +2043,7 @@ class ExecutionService:
                 raise ExecutionNotFoundError("Execution step not found.")
             if (
                 run.status != ExecutionStatus.RUNNING
+                or not self._owns_lease(run)
                 or step.status != ExecutionStepStatus.PENDING
             ):
                 self.db.rollback()
@@ -1401,6 +2057,8 @@ class ExecutionService:
             if count_attempt:
                 step.attempt_count += 1
             step.completed_at = datetime.now(timezone.utc)
+            step.lease_expires_at = None
+            step.outcome_unknown = False
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -1437,7 +2095,10 @@ class ExecutionService:
             )
             if task is None or run is None:
                 raise ExecutionNotFoundError("Execution not found.")
-            if run.status != ExecutionStatus.RUNNING:
+            if (
+                run.status != ExecutionStatus.RUNNING
+                or not self._owns_lease(run)
+            ):
                 return
 
             steps = (
@@ -1463,6 +2124,13 @@ class ExecutionService:
             assignment_ids = {
                 step.task_assignment_id for step in steps
             }
+            steps_by_assignment: dict[int, list[ExecutionStep]] = {}
+            for step in steps:
+                steps_by_assignment.setdefault(
+                    step.task_assignment_id,
+                    [],
+                ).append(step)
+            reputation_agent_ids: set[int] = set()
             for assignment_id in sorted(assignment_ids):
                 assignment = (
                     self.db.query(TaskAssignment)
@@ -1471,6 +2139,59 @@ class ExecutionService:
                 )
                 if assignment is None:
                     continue
+                assignment_steps = steps_by_assignment[assignment_id]
+                if any(step.outcome_unknown for step in assignment_steps):
+                    _log_execution_event(
+                        logging.WARNING,
+                        "agent_reputation_outcome_excluded",
+                        "Ambiguous execution outcome excluded from reputation",
+                        execution_id=execution_id,
+                        task_assignment_id=assignment_id,
+                        agent_id=assignment.agent_id,
+                    )
+                    continue
+                attempted_steps = [
+                    step
+                    for step in assignment_steps
+                    if step.attempt_count > 0
+                ]
+                succeeded = (
+                    bool(attempted_steps)
+                    and all(
+                        step.status == ExecutionStepStatus.COMPLETED
+                        for step in assignment_steps
+                    )
+                )
+                failed_verifiably = any(
+                    step.status == ExecutionStepStatus.FAILED
+                    and step.attempt_count > 0
+                    for step in assignment_steps
+                )
+                if not succeeded and not failed_verifiably:
+                    continue
+                existing_outcome = (
+                    self.db.query(AgentOutcome)
+                    .filter(
+                        AgentOutcome.execution_id == execution_id,
+                        AgentOutcome.task_assignment_id == assignment_id,
+                    )
+                    .first()
+                )
+                if existing_outcome is None:
+                    self.db.add(
+                        AgentOutcome(
+                            agent_id=assignment.agent_id,
+                            execution_id=execution_id,
+                            task_assignment_id=assignment_id,
+                            succeeded=succeeded,
+                            evidence_digest=evidence_digest(
+                                execution_id,
+                                assignment_id,
+                                assignment_steps,
+                            ),
+                        )
+                    )
+                    reputation_agent_ids.add(assignment.agent_id)
                 if assignment.status not in {
                     AssignmentStatus.IN_PROGRESS,
                     AssignmentStatus.ACCEPTED,
@@ -1493,6 +2214,12 @@ class ExecutionService:
                 )
                 self.db.flush()
 
+            self.db.flush()
+            for agent_id in sorted(reputation_agent_ids):
+                refresh_agent_reputation(self.db, agent_id)
+
+            for step in steps:
+                step.lease_expires_at = None
             final_status = (
                 ExecutionStatus.FAILED
                 if any(
@@ -1503,6 +2230,8 @@ class ExecutionService:
             )
             transition_execution(run, final_status)
             run.completed_at = datetime.now(timezone.utc)
+            run.worker_id = None
+            run.lease_expires_at = None
             synchronize_task_status(self.db, task.id)
             self.db.commit()
         except Exception:

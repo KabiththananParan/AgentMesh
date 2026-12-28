@@ -2,6 +2,7 @@
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.agent import Agent, AgentStatus
+from app.services.agent_identity import agent_identity_integrity_is_valid
 
 
 def discover_suitable_agents(
@@ -32,6 +33,9 @@ def discover_suitable_agents(
     suitable_agents = []
 
     for agent in agents:
+        if not agent_identity_integrity_is_valid(agent):
+            continue
+
         agent_capabilities = {
             item.capability for item in agent.capabilities
         }
@@ -59,6 +63,12 @@ def rank_agents(
     return sorted(
         agents,
         key=lambda agent: (
+            -float(
+                agent.trust_score
+                if agent.reputation
+                else 0
+            ),
+            -int(agent.identity_verified),
             -float(
                 agent.reputation.score
                 if agent.reputation

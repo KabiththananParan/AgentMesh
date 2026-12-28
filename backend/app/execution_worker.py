@@ -1,6 +1,7 @@
 import argparse
 import logging
 import time
+from uuid import uuid4
 
 from app.database import SessionLocal
 from app.services.execution import ExecutionService
@@ -17,17 +18,29 @@ def run_worker(
     if poll_interval <= 0:
         raise ValueError("poll_interval must be greater than zero.")
 
+    worker_id = uuid4().hex
     while True:
         db = SessionLocal()
         try:
-            worked = ExecutionService(db).run_next_pending_execution()
+            service = ExecutionService(
+                db,
+                worker_id=worker_id,
+                session_factory=SessionLocal,
+            )
+            recovered = service.recover_stale_executions(limit=10)
+            worked = bool(recovered)
+            if not worked:
+                worked = service.run_next_pending_execution()
         except Exception as error:
             db.rollback()
             logger.error(
                 "Execution worker failed to process a run",
                 extra={
                     "event_type": "execution_worker_error",
-                    "event_data": {"error_type": type(error).__name__},
+                    "event_data": {
+                        "worker_id": worker_id,
+                        "error_type": type(error).__name__,
+                    },
                 },
             )
             worked = False

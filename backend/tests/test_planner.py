@@ -1,6 +1,7 @@
 
 import pytest
 from unittest.mock import Mock, patch
+from pydantic import ValidationError
 
 from app.schemas.planner import ExecutionPlan
 from app.services.planner import (
@@ -37,7 +38,8 @@ def test_planner_service_creates_plan():
                 "step_number": 1,
                 "description": "Load sales dataset",
                 "required_capabilities": ["data_analysis"],
-                "required_permissions": ["read_files"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
             }
         ],
         expected_outcome="Monthly sales report",
@@ -67,6 +69,64 @@ def test_planner_service_rejects_empty_objective():
     mock_provider.generate_plan.assert_not_called()
 
 
+def test_executable_plan_rejects_null_runtime_operation():
+    with pytest.raises(ValidationError, match="runtime_operation"):
+        ExecutionPlan(
+            objective="Analyze sales",
+            steps=[
+                {
+                    "step_number": 1,
+                    "description": "Analyze CSV sales",
+                    "runtime_operation": None,
+                }
+            ],
+            expected_outcome="Sales analysis",
+        )
+
+
+def test_executable_plan_rejects_unsupported_runtime_operation():
+    with pytest.raises(ValidationError, match="runtime_operation"):
+        ExecutionPlan(
+            objective="Analyze sales",
+            steps=[
+                {
+                    "step_number": 1,
+                    "description": "Identify highest-selling product",
+                    "runtime_operation": "identify_highest_selling_product",
+                }
+            ],
+            expected_outcome="Sales analysis",
+        )
+
+
+def test_csv_highest_selling_product_plan_is_two_supported_steps():
+    provider = Mock()
+    planner = PlannerService(provider=provider)
+
+    plan = planner.create_plan(
+        "Analyze this CSV sales data by product, identify the "
+        "highest-selling product, and generate a report."
+    )
+
+    assert len(plan.steps) == 2
+    analysis, report = plan.steps
+    assert analysis.runtime_operation == "analyze_csv"
+    assert analysis.runtime_parameters == {
+        "amount_column": "amount",
+        "group_by_column": "product",
+        "identify_highest_selling_product": True,
+    }
+    assert analysis.required_capabilities == ["data_analysis"]
+    assert analysis.required_permissions == ["process_data"]
+    assert analysis.depends_on == []
+    assert report.runtime_operation == "generate_report"
+    assert report.runtime_parameters == {}
+    assert report.required_capabilities == ["report_generation"]
+    assert report.required_permissions == ["generate_reports"]
+    assert report.depends_on == [1]
+    provider.generate_plan.assert_not_called()
+
+
 @patch("app.services.planner_allocation.allocate_plan")
 def test_planner_orchestrator_generates_and_allocates(
     mock_allocate,
@@ -81,7 +141,8 @@ def test_planner_orchestrator_generates_and_allocates(
                 "step_number": 1,
                 "description": "Analyze sales",
                 "required_capabilities": ["data_analysis"],
-                "required_permissions": ["read_files"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
             }
         ],
         expected_outcome="Sales report",

@@ -26,13 +26,17 @@ def test_allocate_plan_selects_agents_for_all_steps(mock_select):
                 "step_number": 1,
                 "description": "Analyze sales data",
                 "required_capabilities": ["data_analysis"],
-                "required_permissions": ["read_files"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
+                "depends_on": [],
             },
             {
                 "step_number": 2,
                 "description": "Generate business report",
                 "required_capabilities": ["report_generation"],
-                "required_permissions": ["write_files"],
+                "required_permissions": ["generate_reports"],
+                "runtime_operation": "generate_report",
+                "depends_on": [1],
             },
         ],
         expected_outcome="Completed business report",
@@ -67,7 +71,8 @@ def test_allocate_plan_handles_no_suitable_agent(mock_select):
                 "step_number": 1,
                 "description": "Analyze customer feedback",
                 "required_capabilities": ["data_analysis"],
-                "required_permissions": ["read_files"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
             }
         ],
         expected_outcome="Customer sentiment report",
@@ -102,19 +107,23 @@ def test_allocate_plan_handles_mixed_allocation(mock_select):
     mock_select.side_effect = [agent, None]
 
     plan = ExecutionPlan(
-        objective="Analyze and visualize sales data",
+        objective="Analyze and report sales data",
         steps=[
             {
                 "step_number": 1,
                 "description": "Analyze sales data",
                 "required_capabilities": ["data_analysis"],
-                "required_permissions": ["read_files"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
+                "depends_on": [],
             },
             {
                 "step_number": 2,
-                "description": "Generate visualizations",
-                "required_capabilities": ["visualization"],
-                "required_permissions": ["write_files"],
+                "description": "Generate sales report",
+                "required_capabilities": ["report_generation"],
+                "required_permissions": ["generate_reports"],
+                "runtime_operation": "generate_report",
+                "depends_on": [1],
             },
         ],
         expected_outcome="Sales analysis with visualizations",

@@ -23,6 +23,13 @@ from app.schemas.reputation import (
     ReputationReviewCreate,
     ReputationReviewResponse,
     AgentReputationResponse,
+    AgentOutcomeResponse,
+)
+from app.schemas.security import (
+    IdentityChallengeResponse,
+    IdentityVerifyRequest,
+    IdentityVerificationResponse,
+    SecurityEventResponse,
 )
 
 from app.schemas.auth import TokenResponse, TokenData
@@ -45,6 +52,11 @@ __all__ = [
     "ReputationReviewCreate",
     "ReputationReviewResponse",
     "AgentReputationResponse",
+    "AgentOutcomeResponse",
+    "IdentityChallengeResponse",
+    "IdentityVerifyRequest",
+    "IdentityVerificationResponse",
+    "SecurityEventResponse",
     "TokenResponse",
     "TokenData",
     "AgentDiscoveryResponse",

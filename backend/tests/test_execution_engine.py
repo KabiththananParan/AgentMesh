@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
 import time
 
 import httpx
@@ -111,6 +112,11 @@ def allocation_for(agent, steps):
                 description=description,
                 required_capabilities=capabilities,
                 required_permissions=permissions,
+                runtime_operation=(
+                    "generate_report"
+                    if "report_generation" in capabilities
+                    else "analyze_csv"
+                ),
                 depends_on=dependencies,
             ),
             agent_id=agent.id,
@@ -135,10 +141,35 @@ def allocation_for(agent, steps):
     )
 
 
+def mark_execution_stale(db, run, *, stale_since, worker_id="crashed-worker"):
+    run.status = ExecutionStatus.RUNNING
+    run.started_at = stale_since
+    run.completed_at = None
+    run.worker_id = worker_id
+    run.heartbeat_at = stale_since
+    run.lease_expires_at = stale_since
+    run.task.status = TaskStatus.IN_PROGRESS
+    run.task.completed_at = None
+    for assignment in run.task.assignments:
+        assignment.status = AssignmentStatus.IN_PROGRESS
+        assignment.completed_at = None
+    for step in run.steps:
+        step.status = ExecutionStepStatus.RUNNING
+        step.started_at = stale_since
+        step.completed_at = None
+        step.output = None
+        step.lease_expires_at = stale_since
+        step.attempt_count = max(step.attempt_count, 1)
+    db.commit()
+
+
 class RecordingExecutor:
     def __init__(self, handler=None):
         self.handler = handler
         self.requests = []
+
+    def is_operation_retry_safe(self, operation):
+        return False
 
     def execute(self, request: AgentExecutionRequest):
         self.requests.append(request)
@@ -148,6 +179,11 @@ class RecordingExecutor:
             output={"step": request.execution_step_id},
             duration_ms=5,
         )
+
+
+class RetrySafeRecordingExecutor(RecordingExecutor):
+    def is_operation_retry_safe(self, operation):
+        return True
 
 
 def test_execution_passes_dependency_outputs_and_syncs_lifecycle(db):
@@ -345,6 +381,347 @@ def test_recovery_marks_stale_inflight_result_unknown(db):
     assert recovered.status == ExecutionStatus.FAILED
     assert recovered.steps[0].status == ExecutionStepStatus.FAILED
     assert "outcome is unknown" in recovered.steps[0].error_details
+    assert recovered.steps[0].outcome_unknown is True
+
+
+def test_restart_recovers_expired_lease_and_retries_safe_local_work(db):
+    user = create_user(db, "restart_owner")
+    agent = create_agent(db, user.id)
+    allocation = allocation_for(
+        agent,
+        [(1, "Analyze local CSV", ["data_analysis"], ["process_data"], [])],
+    )
+    allocation.allocations[0].step.runtime_parameters = {
+        "amount_column": "amount",
+        "group_by_column": "product",
+        "identify_highest_selling_product": True,
+    }
+    csv_data = "product,amount\nLaptop,8000\nMouse,600\n"
+    run = ExecutionService(db).create_execution(
+        allocation,
+        user.id,
+        input_context={"csv_data": csv_data},
+    )
+    stale_since = datetime.now(timezone.utc) - timedelta(minutes=2)
+    mark_execution_stale(db, run, stale_since=stale_since)
+
+    restarted_worker = ExecutionService(
+        db,
+        executor=LocalAgentExecutor(),
+        max_attempts=2,
+        worker_id="restarted-worker",
+        lease_seconds=3,
+    )
+    recovered_count = restarted_worker.recover_stale_executions(limit=1)
+    recovered = restarted_worker.get_execution(run.id, user.id)
+
+    assert recovered_count == 1
+    assert recovered.status == ExecutionStatus.COMPLETED
+    assert recovered.steps[0].status == ExecutionStepStatus.COMPLETED
+    assert recovered.steps[0].attempt_count == 2
+    assert recovered.steps[0].output["highest_selling_product"] == {
+        "product": "Laptop",
+        "total": "8000",
+    }
+    assert recovered.worker_id is None
+    assert recovered.lease_expires_at is None
+
+
+def test_recovery_does_not_exceed_the_step_attempt_limit(db):
+    user = create_user(db, "attempt_limit_owner")
+    agent = create_agent(db, user.id)
+    run = ExecutionService(db).create_execution(
+        allocation_for(
+            agent,
+            [(1, "Safe retry with one attempt left", [], [], [])],
+        ),
+        user.id,
+    )
+    mark_execution_stale(
+        db,
+        run,
+        stale_since=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+    calls = []
+
+    def fail_retry(request):
+        calls.append(request.execution_step_id)
+        raise AgentExecutionError(
+            "The idempotent runtime timed out.",
+            retryable=True,
+            outcome_unknown=True,
+        )
+
+    service = ExecutionService(
+        db,
+        executor=RetrySafeRecordingExecutor(fail_retry),
+        max_attempts=2,
+        worker_id="attempt-limited-recovery",
+        lease_seconds=3,
+    )
+    assert service.recover_stale_executions(limit=1) == 1
+    recovered = service.get_execution(run.id, user.id)
+
+    assert recovered.status == ExecutionStatus.FAILED
+    assert recovered.steps[0].attempt_count == 2
+    assert recovered.steps[0].outcome_unknown is True
+    assert len(calls) == 1
+
+
+def test_recovery_does_not_claim_a_worker_with_a_valid_lease(db):
+    user = create_user(db, "active_lease_owner")
+    agent = create_agent(db, user.id)
+    run = ExecutionService(db).create_execution(
+        allocation_for(agent, [(1, "Still running", [], [], [])]),
+        user.id,
+    )
+    now = datetime.now(timezone.utc)
+    run.status = ExecutionStatus.RUNNING
+    run.started_at = now - timedelta(minutes=2)
+    run.worker_id = "live-worker"
+    run.heartbeat_at = now
+    run.lease_expires_at = now + timedelta(minutes=1)
+    run.steps[0].status = ExecutionStepStatus.RUNNING
+    run.steps[0].started_at = now - timedelta(minutes=2)
+    run.steps[0].lease_expires_at = now + timedelta(minutes=1)
+    db.commit()
+
+    recovered = ExecutionService(
+        db,
+        executor=RecordingExecutor(),
+        worker_id="replacement-worker",
+        lease_seconds=3,
+    ).recover_stale_executions(limit=1)
+
+    assert recovered == 0
+    assert run.worker_id == "live-worker"
+    assert run.steps[0].status == ExecutionStepStatus.RUNNING
+
+
+def test_recovery_detects_an_expired_step_lease(db):
+    user = create_user(db, "expired_step_lease_owner")
+    agent = create_agent(db, user.id)
+    run = ExecutionService(db).create_execution(
+        allocation_for(agent, [(1, "Expired step", [], [], [])]),
+        user.id,
+    )
+    now = datetime.now(timezone.utc)
+    stale_since = now - timedelta(minutes=2)
+    mark_execution_stale(db, run, stale_since=stale_since)
+    run.heartbeat_at = now
+    run.lease_expires_at = now + timedelta(minutes=1)
+    db.commit()
+
+    recovered = ExecutionService(
+        db,
+        executor=RecordingExecutor(),
+        worker_id="step-lease-recovery",
+        lease_seconds=3,
+    ).recover_stale_executions(limit=1)
+
+    assert recovered == 1
+    assert run.status == ExecutionStatus.FAILED
+    assert run.steps[0].outcome_unknown is True
+
+
+def test_unknown_http_outcome_is_not_replayed_or_manually_retried(
+    db,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "agent_runtime_idempotent_operations", set())
+    user = create_user(db, "unknown_outcome_owner")
+    agent = create_agent(db, user.id)
+    run = ExecutionService(db).create_execution(
+        allocation_for(
+            agent,
+            [(1, "Generate report remotely", ["report_generation"], [], [])],
+        ),
+        user.id,
+    )
+    mark_execution_stale(
+        db,
+        run,
+        stale_since=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+    calls = []
+
+    def reject_unexpected_replay(request):
+        calls.append(request)
+        raise AssertionError("An unknown external operation was replayed.")
+
+    service = ExecutionService(
+        db,
+        executor=HttpAgentExecutor(
+            runtime_url="https://runtime.example/v1",
+            transport=httpx.MockTransport(reject_unexpected_replay),
+        ),
+        worker_id="replacement-worker",
+        lease_seconds=3,
+    )
+    assert service.recover_stale_executions(limit=1) == 1
+    recovered = service.get_execution(run.id, user.id)
+
+    assert recovered.status == ExecutionStatus.FAILED
+    assert recovered.steps[0].status == ExecutionStepStatus.FAILED
+    assert recovered.steps[0].outcome_unknown is True
+    assert calls == []
+    with pytest.raises(
+        ExecutionConflictError,
+        match="outcome is unknown",
+    ):
+        service.retry_failed_step(
+            recovered.id,
+            recovered.steps[0].id,
+            user.id,
+        )
+
+
+def test_allowlisted_http_operation_is_replayed_with_stable_key(
+    db,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        settings,
+        "agent_runtime_idempotent_operations",
+        {"generate_report"},
+    )
+    user = create_user(db, "idempotent_runtime_owner")
+    agent = create_agent(db, user.id)
+    run = ExecutionService(db).create_execution(
+        allocation_for(
+            agent,
+            [(1, "Idempotent remote report", ["report_generation"], [], [])],
+        ),
+        user.id,
+    )
+    step_id = run.steps[0].id
+    stable_key = run.steps[0].idempotency_key
+    mark_execution_stale(
+        db,
+        run,
+        stale_since=datetime.now(timezone.utc) - timedelta(minutes=2),
+    )
+    observed_keys = []
+
+    def respond(request):
+        observed_keys.append(request.headers["Idempotency-Key"])
+        return httpx.Response(200, json={"success": True, "output": {}})
+
+    service = ExecutionService(
+        db,
+        executor=HttpAgentExecutor(
+            runtime_url="https://runtime.example/v1",
+            transport=httpx.MockTransport(respond),
+        ),
+        max_attempts=2,
+        worker_id="idempotent-runtime-recovery",
+        lease_seconds=3,
+    )
+    assert service.recover_stale_executions(limit=1) == 1
+    recovered = service.get_execution(run.id, user.id)
+
+    assert recovered.status == ExecutionStatus.COMPLETED
+    assert recovered.steps[0].id == step_id
+    assert recovered.steps[0].attempt_count == 2
+    assert observed_keys == [stable_key]
+
+
+def test_concurrent_workers_claim_an_execution_only_once(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'worker-claims.db'}",
+        connect_args={"check_same_thread": False, "timeout": 5},
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+        bind=engine,
+    )
+    first_entered_runtime = Event()
+    release_runtime = Event()
+    calls = []
+    execution_ids = []
+
+    def execute_once(request):
+        calls.append(request.execution_step_id)
+        first_entered_runtime.set()
+        if not release_runtime.wait(timeout=5):
+            raise AssertionError("Test did not release the runtime call.")
+        return AgentExecutionResult(output={"ok": True}, duration_ms=1)
+
+    executor = RecordingExecutor(execute_once)
+    setup_db = session_factory()
+    try:
+        user = create_user(setup_db, "concurrent_worker_owner")
+        agent = create_agent(setup_db, user.id)
+        created_run = ExecutionService(
+            setup_db,
+            executor=executor,
+        ).create_execution(
+            allocation_for(agent, [(1, "Only one dispatch", [], [], [])]),
+            user.id,
+        )
+        execution_ids.append(created_run.id)
+        setup_db.close()
+
+        def run_first_worker():
+            worker_db = session_factory()
+            try:
+                return ExecutionService(
+                    worker_db,
+                    executor=executor,
+                    worker_id="worker-one",
+                    session_factory=session_factory,
+                    lease_seconds=3,
+                ).run_next_pending_execution()
+            finally:
+                worker_db.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first_worker = pool.submit(run_first_worker)
+            assert first_entered_runtime.wait(timeout=5)
+            first_db = session_factory()
+            try:
+                first_heartbeat = first_db.get(
+                    ExecutionRun,
+                    execution_ids[0],
+                ).heartbeat_at
+            finally:
+                first_db.close()
+            time.sleep(3.2)
+
+            second_db = session_factory()
+            try:
+                second_service = ExecutionService(
+                    second_db,
+                    executor=executor,
+                    worker_id="worker-two",
+                    session_factory=session_factory,
+                    lease_seconds=3,
+                )
+                second_recovered = (
+                    second_service.recover_stale_executions(limit=1)
+                )
+                second_claimed = second_service.run_next_pending_execution()
+                latest_run = second_db.get(ExecutionRun, execution_ids[0])
+                latest_heartbeat = latest_run.heartbeat_at
+            finally:
+                second_db.close()
+            release_runtime.set()
+            assert first_worker.result(timeout=5) is True
+
+        assert second_claimed is False
+        assert second_recovered == 0
+        assert ExecutionService._utc(latest_heartbeat) > (
+            ExecutionService._utc(first_heartbeat)
+        )
+        assert len(calls) == 1
+    finally:
+        release_runtime.set()
+        setup_db.close()
+        Base.metadata.drop_all(engine)
+        engine.dispose()
 
 
 def test_cancel_execution_cancels_task_assignments_and_steps(db):
@@ -613,15 +990,15 @@ def test_local_runtime_groups_csv_by_configured_product():
         runtime_parameters={
             "amount_column": "amount",
             "group_by_column": "product",
+            "identify_highest_selling_product": True,
         },
         input_context={
             "csv_data": (
                 "product,amount\n"
-                "Widget,3000\n"
-                "Widget,2500\n"
-                "Gadget,2000\n"
-                "Gadget,1000\n"
-                "Gizmo,2100\n"
+                "Laptop,5000\n"
+                "Phone,2500\n"
+                "Laptop,3000\n"
+                "Tablet,1500\n"
             )
         },
         required_capabilities=["data_analysis"],
@@ -634,12 +1011,47 @@ def test_local_runtime_groups_csv_by_configured_product():
 
     assert output["group_by_column"] == "product"
     assert output["group_totals"] == {
-        "Gadget": "3000",
-        "Gizmo": "2100",
-        "Widget": "5500",
+        "Laptop": "8000",
+        "Phone": "2500",
+        "Tablet": "1500",
     }
-    assert output["total"] == "10600"
-    assert output["average"] == "2120"
+    assert output["total"] == "12000"
+    assert output["average"] == "3000"
+    assert output["highest_selling_product"] == {
+        "product": "Laptop",
+        "total": "8000",
+    }
+
+
+def test_local_runtime_rejects_unknown_csv_parameter():
+    executor = LocalAgentExecutor()
+    request = AgentExecutionRequest(
+        execution_id=1,
+        execution_step_id=1,
+        agent_id=1,
+        task_id=1,
+        description="Analyze product sales",
+        runtime_operation="analyze_csv",
+        runtime_parameters={
+            "amount_column": "amount",
+            "group_by_column": "product",
+            "identify_highest_selling_product": True,
+            "include_inventory": True,
+        },
+        input_context={
+            "csv_data": "product,amount\nLaptop,8000\n"
+        },
+        required_capabilities=["data_analysis"],
+        required_permissions=["process_data"],
+        granted_permissions=["process_data"],
+        idempotency_key="unsupported-csv-option",
+    )
+
+    with pytest.raises(
+        AgentExecutionError,
+        match="received unsupported parameters",
+    ):
+        executor.execute(request)
 
 
 def test_local_runtime_groups_by_product_when_month_is_unavailable():
@@ -680,6 +1092,10 @@ def test_local_runtime_identifies_highest_selling_product():
             "Gadget": "3000",
             "Gizmo": "2100",
             "Widget": "5500",
+        },
+        "highest_selling_product": {
+            "product": "Widget",
+            "total": "5500",
         },
     }
     request = AgentExecutionRequest(
@@ -803,6 +1219,7 @@ def test_local_runtime_executes_csv_analysis_and_report_end_to_end(
                     runtime_parameters={
                         "amount_column": "amount",
                         "group_by_column": "product",
+                        "identify_highest_selling_product": True,
                     },
                     depends_on=[],
                 ),
@@ -831,11 +1248,10 @@ def test_local_runtime_executes_csv_analysis_and_report_end_to_end(
     input_context = {
         "csv_data": (
             "month,product,amount\n"
-            "January,Widget,3000\n"
-            "January,Widget,2500\n"
-            "January,Gadget,2000\n"
-            "February,Gadget,1000\n"
-            "February,Gizmo,2100\n"
+            "January,Laptop,5000\n"
+            "January,Phone,2500\n"
+            "February,Laptop,3000\n"
+            "February,Tablet,1500\n"
         )
     }
 
@@ -893,31 +1309,39 @@ def test_local_runtime_executes_csv_analysis_and_report_end_to_end(
     )
     assert analysis.output == {
         "operation": "analyze_csv",
-        "row_count": 5,
+        "row_count": 4,
         "columns": ["month", "product", "amount"],
         "amount_column": "amount",
         "group_by_column": "product",
-        "total": "10600",
-        "average": "2120",
+        "total": "12000",
+        "average": "3000",
         "group_totals": {
-            "Gadget": "3000",
-            "Gizmo": "2100",
-            "Widget": "5500",
+            "Laptop": "8000",
+            "Phone": "2500",
+            "Tablet": "1500",
+        },
+        "highest_selling_product": {
+            "product": "Laptop",
+            "total": "8000",
         },
     }
     assert report_result.input_context["dependency_outputs"]["1"] == (
         analysis.output
     )
-    assert "Total amount: 10600" in report_result.output["report"]
-    assert "Widget: 5500" in report_result.output["report"]
+    assert "Rows analyzed: 4" in report_result.output["report"]
+    assert "Total amount: 12000" in report_result.output["report"]
+    assert "Average amount: 3000" in report_result.output["report"]
+    assert "Laptop: 8000" in report_result.output["report"]
+    assert "Phone: 2500" in report_result.output["report"]
+    assert "Tablet: 1500" in report_result.output["report"]
     assert (
-        "Highest-selling product: Widget (5500)"
+        "Highest-selling product: Laptop (8000)"
         in report_result.output["report"]
     )
     assert report_result.output["highest_value_group"] == {
         "column": "product",
-        "value": "Widget",
-        "total": "5500",
+        "value": "Laptop",
+        "total": "8000",
     }
     assert report_result.status is ExecutionStepStatus.COMPLETED
 
@@ -1024,6 +1448,144 @@ def test_planner_endpoint_queues_plan_for_local_runtime(
         worker_session.close()
 
 
+def test_planner_allocation_then_execution_submission_preserves_task(
+    db,
+    monkeypatch,
+):
+    import app.api.v1.endpoints.planner as planner_endpoint
+
+    owner = create_user(db, "allocation_execution_owner")
+    agent = create_agent(db, owner.id, "Sales workflow agent")
+    task = Task(
+        user_id=owner.id,
+        title="Analyze sales",
+        description="Analyze CSV sales and report the highest-selling product",
+        status=TaskStatus.PLANNING,
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+
+    plan = ExecutionPlan(
+        objective="Analyze CSV sales and report the highest-selling product",
+        expected_outcome="Product sales report",
+        steps=[
+            PlanStep(
+                step_number=1,
+                description="Analyze product sales",
+                required_capabilities=["data_analysis"],
+                required_permissions=["process_data"],
+                runtime_operation="analyze_csv",
+                runtime_parameters={
+                    "amount_column": "amount",
+                    "group_by_column": "product",
+                    "identify_highest_selling_product": True,
+                },
+                depends_on=[],
+            ),
+            PlanStep(
+                step_number=2,
+                description="Generate a product sales report",
+                required_capabilities=["report_generation"],
+                required_permissions=["generate_reports"],
+                runtime_operation="generate_report",
+                depends_on=[1],
+            ),
+        ],
+    )
+
+    class StubPlannerService:
+        def __init__(self, provider):
+            self.provider = provider
+
+        def create_plan(self, objective):
+            assert objective == plan.objective
+            return plan
+
+    monkeypatch.setattr(
+        planner_endpoint,
+        "GroqPlannerProvider",
+        lambda: object(),
+    )
+    monkeypatch.setattr(
+        planner_endpoint,
+        "PlannerService",
+        StubPlannerService,
+    )
+
+    def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: owner
+    client = TestClient(app)
+    try:
+        allocation_response = client.post(
+            "/api/v1/planner/generate-and-allocate",
+            json={"objective": plan.objective},
+        )
+        assert allocation_response.status_code == 200
+        allocation = allocation_response.json()
+        assert "task_id" not in allocation
+        assert "status" not in allocation
+        assert allocation["allocated_steps"] == 2
+        assert db.get(Task, task.id).status is TaskStatus.PLANNING
+        assert db.query(TaskAssignment).filter_by(
+            task_id=task.id
+        ).count() == 0
+
+        execution_response = client.post(
+            "/api/v1/executions/",
+            json={
+                "task_id": task.id,
+                "allocation": allocation,
+                "input_context": {
+                    "csv_data": "product,amount\nWidget,10\nGadget,5\n"
+                },
+            },
+        )
+        assert execution_response.status_code == 202
+        execution = execution_response.json()
+        assert execution["task_id"] == task.id
+        assert execution["status"] == "pending"
+        assert db.get(Task, task.id).status is TaskStatus.PLANNING
+
+        duplicate_response = client.post(
+            "/api/v1/executions/",
+            json={
+                "task_id": task.id,
+                "allocation": allocation,
+            },
+        )
+        assert duplicate_response.status_code == 409
+        assert "already has an active execution" in (
+            duplicate_response.json()["detail"]
+        )
+
+        terminal_task = Task(
+            user_id=owner.id,
+            title="Completed task",
+            description="A legitimately completed task",
+            status=TaskStatus.COMPLETED,
+        )
+        db.add(terminal_task)
+        db.commit()
+        terminal_response = client.post(
+            "/api/v1/executions/",
+            json={
+                "task_id": terminal_task.id,
+                "allocation": allocation,
+            },
+        )
+        assert terminal_response.status_code == 409
+        assert terminal_response.json()["detail"] == (
+            "Cannot execute a plan for a terminal task."
+        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
+
+
 def test_invalid_dependency_graph_is_rejected():
     with pytest.raises(ValueError, match="contain a cycle"):
         PlanAllocation(
@@ -1033,6 +1595,7 @@ def test_invalid_dependency_graph_is_rejected():
                     step=PlanStep(
                         step_number=1,
                         description="one",
+                        runtime_operation="analyze_csv",
                         depends_on=[2],
                     ),
                     agent_id=1,
@@ -1043,6 +1606,7 @@ def test_invalid_dependency_graph_is_rejected():
                     step=PlanStep(
                         step_number=2,
                         description="two",
+                        runtime_operation="analyze_csv",
                         depends_on=[1],
                     ),
                     agent_id=1,
@@ -1060,9 +1624,21 @@ def test_legacy_plan_steps_default_to_sequential_dependencies():
     plan = ExecutionPlan(
         objective="legacy plan",
         steps=[
-            {"step_number": 1, "description": "First"},
-            {"step_number": 2, "description": "Second"},
-            {"step_number": 3, "description": "Third"},
+            {
+                "step_number": 1,
+                "description": "First",
+                "runtime_operation": "analyze_csv",
+            },
+            {
+                "step_number": 2,
+                "description": "Second",
+                "runtime_operation": "analyze_csv",
+            },
+            {
+                "step_number": 3,
+                "description": "Third",
+                "runtime_operation": "analyze_csv",
+            },
         ],
         expected_outcome="Done",
     )

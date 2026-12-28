@@ -9,6 +9,8 @@ from app.models.task import Task, TaskStatus
 from app.models.task_assignment import TaskAssignment, AssignmentStatus
 from app.models.reputation_review import ReputationReview
 from app.models.agent_reputation import AgentReputation
+from app.models.agent_outcome import AgentOutcome
+from app.models.security_event import SecurityEvent
 from app.models.execution import (
     ExecutionRun,
     ExecutionStatus,
@@ -30,6 +32,8 @@ __all__ = [
     "AssignmentStatus",
     "ReputationReview",
     "AgentReputation",
+    "AgentOutcome",
+    "SecurityEvent",
     "ExecutionRun",
     "ExecutionStatus",
     "ExecutionStep",

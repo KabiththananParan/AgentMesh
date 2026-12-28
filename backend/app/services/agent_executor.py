@@ -24,12 +24,18 @@ class AgentExecutionError(Exception):
         message: str,
         *,
         retryable: bool = False,
+        outcome_unknown: bool = False,
     ):
         self.retryable = retryable
+        self.outcome_unknown = outcome_unknown
         super().__init__(message)
 
 
 class AgentExecutor(Protocol):
+    def is_operation_retry_safe(self, operation: str | None) -> bool:
+        """Return whether repeating an operation cannot duplicate side effects."""
+        ...
+
     def execute(
         self,
         request: AgentExecutionRequest,
@@ -46,6 +52,9 @@ class LocalAgentExecutor:
     max_groups = 2_000
     max_columns = 100
     max_group_name_length = 128
+
+    def is_operation_retry_safe(self, operation: str | None) -> bool:
+        return operation in {"analyze_csv", "generate_report"}
 
     def execute(
         self,
@@ -91,23 +100,38 @@ class LocalAgentExecutor:
             "amount",
         )
         group_by_column = request.runtime_parameters.get("group_by_column")
+        identify_highest_selling_product = request.runtime_parameters.get(
+            "identify_highest_selling_product",
+            False,
+        )
         if (
             set(request.runtime_parameters)
-            - {"amount_column", "group_by_column"}
+            - {
+                "amount_column",
+                "group_by_column",
+                "identify_highest_selling_product",
+            }
         ):
             raise AgentExecutionError(
                 "The local CSV operation received unsupported parameters."
             )
-        if any(
-            not isinstance(value, str)
-            for value in request.runtime_parameters.values()
+        if (
+            not isinstance(amount_column, str)
+            or (
+                group_by_column is not None
+                and not isinstance(group_by_column, str)
+            )
         ):
             raise AgentExecutionError(
-                "Local CSV parameters must be strings."
+                "Local CSV column parameters must be strings."
+            )
+        if not isinstance(identify_highest_selling_product, bool):
+            raise AgentExecutionError(
+                "identify_highest_selling_product must be a boolean."
             )
         if (
             len(amount_column) > 128
-            or             (
+            or (
                 group_by_column is not None
                 and len(group_by_column) > 128
             )
@@ -142,6 +166,11 @@ class LocalAgentExecutor:
                 )
             else:
                 group_by = group_by_column
+            if identify_highest_selling_product and group_by != "product":
+                raise AgentExecutionError(
+                    "Highest-selling-product identification requires "
+                    "group_by_column='product'."
+                )
 
             count = 0
             total = Decimal(0)
@@ -208,6 +237,17 @@ class LocalAgentExecutor:
                 "CSV analysis requires at least one data row."
             )
 
+        highest_selling_product = None
+        if identify_highest_selling_product and grouped_totals:
+            product, product_total = min(
+                grouped_totals.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+            highest_selling_product = {
+                "product": product,
+                "total": self._format_decimal(product_total),
+            }
+
         return {
             "operation": "analyze_csv",
             "row_count": count,
@@ -220,6 +260,7 @@ class LocalAgentExecutor:
                 key: self._format_decimal(value)
                 for key, value in sorted(grouped_totals.items())
             },
+            "highest_selling_product": highest_selling_product,
         }
 
     def _generate_report(
@@ -266,15 +307,37 @@ class LocalAgentExecutor:
             reverse=True,
         )
         group_column = str(analysis.get("group_by_column") or "group")
-        highest_group = (
-            {
-                "column": group_column,
-                "value": sorted_groups[0][0],
-                "total": sorted_groups[0][1],
+        highest_selling_product = analysis.get("highest_selling_product")
+        if highest_selling_product is not None:
+            if (
+                not isinstance(highest_selling_product, dict)
+                or not isinstance(
+                    highest_selling_product.get("product"),
+                    str,
+                )
+                or not isinstance(
+                    highest_selling_product.get("total"),
+                    str,
+                )
+            ):
+                raise AgentExecutionError(
+                    "The CSV analysis output has invalid highest-product data."
+                )
+            highest_group = {
+                "column": "product",
+                "value": highest_selling_product["product"],
+                "total": highest_selling_product["total"],
             }
-            if sorted_groups
-            else None
-        )
+        else:
+            highest_group = (
+                {
+                    "column": group_column,
+                    "value": sorted_groups[0][0],
+                    "total": sorted_groups[0][1],
+                }
+                if sorted_groups
+                else None
+            )
         group_lines = (
             "\n".join(
                 f"- {html.escape(name, quote=False)}: {amount}"
@@ -379,6 +442,12 @@ class HttpAgentExecutor:
         )
         self.transport = transport
 
+    def is_operation_retry_safe(self, operation: str | None) -> bool:
+        return bool(
+            operation
+            and operation in settings.agent_runtime_idempotent_operations
+        )
+
     def execute(
         self,
         request: AgentExecutionRequest,
@@ -415,17 +484,20 @@ class HttpAgentExecutor:
             raise AgentExecutionError(
                 "The agent runtime timed out.",
                 retryable=True,
+                outcome_unknown=True,
             ) from error
         except httpx.RequestError as error:
             raise AgentExecutionError(
                 "The agent runtime could not be reached.",
                 retryable=True,
+                outcome_unknown=True,
             ) from error
 
         if response.status_code >= 500:
             raise AgentExecutionError(
                 "The agent runtime returned a server error.",
                 retryable=True,
+                outcome_unknown=True,
             )
         if response.is_error:
             raise AgentExecutionError(

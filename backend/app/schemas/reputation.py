@@ -43,3 +43,22 @@ class AgentReputationResponse(BaseModel):
     total_reviews: int = Field(ge=0)
     successful_tasks: int = Field(ge=0)
     failed_tasks: int = Field(ge=0)
+    total_outcomes: int = Field(ge=0, default=0)
+    trust_score: Decimal = Field(ge=0, le=100, default=Decimal("0.00"))
+    identity_verified: bool = False
+    score_formula: str = (
+        "trust_score = 100 * successful_tasks / total_outcomes; "
+        "0 when total_outcomes is 0"
+    )
+
+
+class AgentOutcomeResponse(BaseModel):
+    id: int
+    agent_id: int
+    execution_id: int
+    task_assignment_id: int
+    succeeded: bool
+    evidence_digest: str
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

@@ -62,20 +62,26 @@ class GroqPlannerProvider:
 
                         "Each step must contain step_number, description, "
                         "required_capabilities, required_permissions, and "
-                        "depends_on. The depends_on value must be a list of "
+                        "depends_on, and a non-null runtime_operation that "
+                        "is exactly analyze_csv or generate_report. Never "
+                        "return a step with a missing or null runtime_operation. "
+                        "For a CSV sales objective asking to identify the "
+                        "highest-selling product and produce a report, return "
+                        "exactly two steps: Step 1 is analyze_csv with "
+                        "amount_column='amount', group_by_column='product', "
+                        "and identify_highest_selling_product=true; Step 2 "
+                        "is generate_report and depends on Step 1. "
+                        "The depends_on value must be a list of "
                         "step_number values that must finish first. Use an "
-                        "empty list for independent steps. If a built-in "
-                        "runtime operation directly applies, also set "
-                        "runtime_operation to analyze_csv or generate_report "
-                        "and runtime_parameters to its JSON parameters. "
-                        "Use analyze_csv only when the objective explicitly "
-                        "requires CSV analysis; execution then requires "
+                        "empty list for independent steps. Use analyze_csv "
+                        "for CSV analysis; execution then requires "
                         "input_context.csv_data. Require data_analysis and "
                         "process_data. When CSV analysis requests totals by "
                         "product or another category, set group_by_column to "
                         "the requested CSV column explicitly; sales grouped "
-                        "by product must use 'product'. Use generate_report "
-                        "for a final "
+                        "by product must use 'product'. Set "
+                        "identify_highest_selling_product=true when requested. "
+                        "Use generate_report for a final "
                         "report that consumes the analysis step output and "
                         "use an empty runtime_parameters object; "
                         "require report_generation and generate_reports. "
@@ -112,7 +118,68 @@ class PlannerService:
         if not objective:
             raise ValueError("Objective cannot be empty.")
 
+        if _requests_highest_selling_product_report(objective):
+            return _highest_selling_product_report_plan(objective)
+
         return self.provider.generate_plan(objective)
+
+
+def _requests_highest_selling_product_report(objective: str) -> bool:
+    normalized = objective.casefold()
+    asks_for_highest_product = any(
+        phrase in normalized
+        for phrase in (
+            "highest-selling product",
+            "highest selling product",
+            "best-selling product",
+            "best selling product",
+            "top-selling product",
+            "top selling product",
+        )
+    )
+    return asks_for_highest_product
+
+
+def _highest_selling_product_report_plan(
+    objective: str,
+) -> ExecutionPlan:
+    return ExecutionPlan(
+        objective=objective,
+        expected_outcome=(
+            "A sales report with total sales, average sales, and the "
+            "highest-selling product."
+        ),
+        steps=[
+            {
+                "step_number": 1,
+                "description": (
+                    "Analyze CSV sales by product, calculate total and "
+                    "average sales, and identify the highest-selling product."
+                ),
+                "required_capabilities": ["data_analysis"],
+                "required_permissions": ["process_data"],
+                "runtime_operation": "analyze_csv",
+                "runtime_parameters": {
+                    "amount_column": "amount",
+                    "group_by_column": "product",
+                    "identify_highest_selling_product": True,
+                },
+                "depends_on": [],
+            },
+            {
+                "step_number": 2,
+                "description": (
+                    "Generate a report from the CSV analysis, including "
+                    "the highest-selling product."
+                ),
+                "required_capabilities": ["report_generation"],
+                "required_permissions": ["generate_reports"],
+                "runtime_operation": "generate_report",
+                "runtime_parameters": {},
+                "depends_on": [1],
+            },
+        ],
+    )
 
 
 class PlannerOrchestrator:

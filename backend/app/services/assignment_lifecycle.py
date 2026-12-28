@@ -411,6 +411,7 @@ def _cancel_active_steps_for_assignment(
     for step in steps:
         transition_execution_step(step, ExecutionStepStatus.CANCELLED)
         step.completed_at = now
+        step.lease_expires_at = None
 
     for run_id in run_ids:
         run = (
@@ -437,6 +438,8 @@ def _cancel_active_steps_for_assignment(
         ):
             transition_execution(run, ExecutionStatus.FAILED)
             run.completed_at = now
+            run.worker_id = None
+            run.lease_expires_at = None
 
 
 def _cancel_active_executions_for_task(
@@ -459,6 +462,8 @@ def _cancel_active_executions_for_task(
     for run in runs:
         transition_execution(run, ExecutionStatus.CANCELLED)
         run.completed_at = now
+        run.worker_id = None
+        run.lease_expires_at = None
         for step in run.steps:
             if step.status in {
                 ExecutionStepStatus.PENDING,
@@ -469,3 +474,4 @@ def _cancel_active_executions_for_task(
                     ExecutionStepStatus.CANCELLED,
                 )
                 step.completed_at = now
+                step.lease_expires_at = None

@@ -72,6 +72,9 @@ class AgentResponse(BaseModel):
     permissions: list[AgentPermissionResponse]
     status: AgentStatus
     created_at: datetime
+    identity_fingerprint: str | None = None
+    identity_verified_at: datetime | None = None
+    identity_verified: bool = False
 
     model_config = ConfigDict(
         from_attributes=True,
@@ -88,6 +91,10 @@ class AgentDiscoveryResponse(BaseModel):
     permissions: list[AgentPermissionResponse]
     status: AgentStatus
     created_at: datetime
+    identity_verified: bool = False
+    trust_score: float = 0.0
+    successful_tasks: int = 0
+    failed_tasks: int = 0
 
     model_config = ConfigDict(
         from_attributes=True,

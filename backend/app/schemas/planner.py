@@ -43,7 +43,7 @@ class PlanStep(BaseModel):
     runtime_operation: Literal[
         "analyze_csv",
         "generate_report",
-    ] | None = None
+    ]
     runtime_parameters: dict[str, Any] = Field(default_factory=dict)
     depends_on: list[int] | None = Field(
         default=None,

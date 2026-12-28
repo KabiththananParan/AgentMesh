@@ -62,6 +62,14 @@ class Settings(BaseSettings):
         gt=0,
         le=600,
     )
+    agent_runtime_idempotent_operations: set[str] = Field(
+        default_factory=set,
+    )
+    agent_execution_lease_seconds: int = Field(
+        default=30,
+        ge=3,
+        le=3600,
+    )
     agent_execution_max_parallel_steps: int = Field(
         default=4,
         ge=1,
