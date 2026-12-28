@@ -19,6 +19,7 @@ from app.models.base import Base
 if TYPE_CHECKING:
     from app.models.task import Task
     from app.models.agent import Agent
+    from app.models.execution import ExecutionStep
 
 
 class AssignmentStatus(enum.Enum):
@@ -97,4 +98,10 @@ class TaskAssignment(Base):
     agent: Mapped["Agent"] = relationship(
         "Agent",
         back_populates="assignments",
+    )
+
+    execution_steps: Mapped[list["ExecutionStep"]] = relationship(
+        "ExecutionStep",
+        back_populates="task_assignment",
+        passive_deletes=True,
     )

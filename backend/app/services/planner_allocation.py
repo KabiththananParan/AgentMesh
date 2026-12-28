@@ -47,6 +47,7 @@ def allocate_plan(
     return PlanAllocation(
         objective=plan.objective,
         allocations=allocations,
+        expected_outcome=plan.expected_outcome,
         total_steps=len(allocations),
         allocated_steps=allocated_steps,
         unallocated_steps=len(allocations) - allocated_steps,

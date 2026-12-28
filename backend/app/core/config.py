@@ -1,7 +1,7 @@
 
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 from pydantic import (
     Field,
@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     ] = "development"
 
     debug: bool = True
+    agent_runtime_provider: Literal["local", "http"] = "local"
 
     # Database configuration
     db_host: NonEmptyString = "localhost"
@@ -53,6 +54,25 @@ class Settings(BaseSettings):
         gt=0,
     )
 
+    # Optional external agent runtime. When unset, execution fails closed.
+    agent_runtime_url: str | None = None
+    agent_runtime_api_key: SecretStr | None = None
+    agent_runtime_timeout_seconds: float = Field(
+        default=60,
+        gt=0,
+        le=600,
+    )
+    agent_execution_max_parallel_steps: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+    )
+    agent_execution_max_attempts: int = Field(
+        default=1,
+        ge=1,
+        le=5,
+    )
+
     # CORS settings
     cors_origins: list[str] = Field(
         default_factory=lambda: [
@@ -67,6 +87,44 @@ class Settings(BaseSettings):
             raise ValueError(
                 "DEBUG must be False when APP_ENV is production."
             )
+
+        return self
+
+    @model_validator(mode="after")
+    def validate_agent_runtime_settings(self):
+        if self.agent_runtime_api_key and not self.agent_runtime_url:
+            raise ValueError(
+                "AGENT_RUNTIME_URL is required when an API key is configured."
+            )
+
+        if self.agent_runtime_url:
+            parsed_url = urlsplit(self.agent_runtime_url)
+            if (
+                parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.hostname
+                or parsed_url.username
+                or parsed_url.password
+                or parsed_url.query
+                or parsed_url.fragment
+            ):
+                raise ValueError(
+                    "AGENT_RUNTIME_URL must be an HTTP(S) URL without "
+                    "credentials, query parameters, or a fragment."
+                )
+            if (
+                self.app_env == "production"
+                and parsed_url.scheme != "https"
+            ):
+                raise ValueError(
+                    "AGENT_RUNTIME_URL must use HTTPS in production."
+                )
+            if (
+                self.app_env == "production"
+                and not self.agent_runtime_api_key
+            ):
+                raise ValueError(
+                    "AGENT_RUNTIME_API_KEY is required in production."
+                )
 
         return self
 

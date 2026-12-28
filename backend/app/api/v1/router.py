@@ -1,7 +1,15 @@
 
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import health, users, auth, agents, tasks, planner
+from app.api.v1.endpoints import (
+    health,
+    users,
+    auth,
+    agents,
+    tasks,
+    planner,
+    executions,
+)
 
 
 api_router = APIRouter()
@@ -36,4 +44,10 @@ api_router.include_router(
     planner.router,
     prefix="/planner",
     tags=["Planner"],
+)
+
+api_router.include_router(
+    executions.router,
+    prefix="/executions",
+    tags=["Executions"],
 )

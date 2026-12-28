@@ -3,12 +3,22 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.models.execution import (
+    ExecutionRun,
+    ExecutionStatus,
+    ExecutionStep,
+    ExecutionStepStatus,
+)
 from app.models.task import Task, TaskStatus
 from app.models.task_assignment import (
     AssignmentStatus,
     TaskAssignment,
 )
 from app.services.execution_context import AgentExecutionContext
+from app.services.execution_lifecycle import (
+    transition_execution,
+    transition_execution_step,
+)
 
 
 ALLOWED_TRANSITIONS = {
@@ -147,7 +157,29 @@ def update_assignment_as_agent(
     context: AgentExecutionContext,
     new_status: AssignmentStatus,
 ) -> TaskAssignment:
-    """Update an assignment using a trusted internal agent context."""
+    """Update and commit an assignment for a trusted agent context."""
+
+    try:
+        assignment = update_assignment_as_agent_in_transaction(
+            db=db,
+            context=context,
+            new_status=new_status,
+        )
+        db.commit()
+        db.refresh(assignment)
+    except Exception:
+        db.rollback()
+        raise
+
+    return assignment
+
+
+def update_assignment_as_agent_in_transaction(
+    db: Session,
+    context: AgentExecutionContext,
+    new_status: AssignmentStatus,
+) -> TaskAssignment:
+    """Apply a validated agent transition without committing the session."""
 
     # 1. Lock the parent Task first.
     task = (
@@ -203,14 +235,6 @@ def update_assignment_as_agent(
 
     # 5. Synchronize parent Task.
     synchronize_task_status(db, assignment.task_id)
-
-    # 6. Commit both changes together.
-    try:
-        db.commit()
-        db.refresh(assignment)
-    except Exception:
-        db.rollback()
-        raise
 
     return assignment
 
@@ -268,6 +292,8 @@ def cancel_assignment_as_owner(
     assignment.status = AssignmentStatus.CANCELLED
     assignment.completed_at = datetime.now(timezone.utc)
 
+    _cancel_active_steps_for_assignment(db, assignment.id)
+
     # 6. Synchronize the parent Task.
     synchronize_task_status(db, task_id)
 
@@ -288,6 +314,28 @@ def cancel_task_as_owner(
     owner_id: int,
 ) -> Task:
     """Cancel an entire Task and its remaining active assignments."""
+
+    try:
+        task = cancel_task_as_owner_in_transaction(
+            db=db,
+            task_id=task_id,
+            owner_id=owner_id,
+        )
+        db.commit()
+        db.refresh(task)
+    except Exception:
+        db.rollback()
+        raise
+
+    return task
+
+
+def cancel_task_as_owner_in_transaction(
+    db: Session,
+    task_id: int,
+    owner_id: int,
+) -> Task:
+    """Apply task cancellation without committing the session."""
 
     # Lock and verify Task ownership.
     task = (
@@ -332,12 +380,92 @@ def cancel_task_as_owner(
     # Cancel the parent Task.
     task.status = TaskStatus.CANCELLED
     task.completed_at = now
-
-    try:
-        db.commit()
-        db.refresh(task)
-    except Exception:
-        db.rollback()
-        raise
+    _cancel_active_executions_for_task(db, task_id, now)
 
     return task
+
+
+def _cancel_active_steps_for_assignment(
+    db: Session,
+    assignment_id: int,
+) -> None:
+    now = datetime.now(timezone.utc)
+    steps = (
+        db.query(ExecutionStep)
+        .join(ExecutionRun)
+        .filter(
+            ExecutionStep.task_assignment_id == assignment_id,
+            ExecutionStep.status.in_([
+                ExecutionStepStatus.PENDING,
+                ExecutionStepStatus.RUNNING,
+            ]),
+            ExecutionRun.status.in_([
+                ExecutionStatus.PENDING,
+                ExecutionStatus.RUNNING,
+            ]),
+        )
+        .with_for_update()
+        .all()
+    )
+    run_ids = {step.execution_id for step in steps}
+    for step in steps:
+        transition_execution_step(step, ExecutionStepStatus.CANCELLED)
+        step.completed_at = now
+
+    for run_id in run_ids:
+        run = (
+            db.query(ExecutionRun)
+            .filter(ExecutionRun.id == run_id)
+            .with_for_update()
+            .first()
+        )
+        if run is None:
+            continue
+        all_steps = (
+            db.query(ExecutionStep)
+            .filter(ExecutionStep.execution_id == run_id)
+            .all()
+        )
+        if all(
+            step.status
+            in {
+                ExecutionStepStatus.COMPLETED,
+                ExecutionStepStatus.FAILED,
+                ExecutionStepStatus.CANCELLED,
+            }
+            for step in all_steps
+        ):
+            transition_execution(run, ExecutionStatus.FAILED)
+            run.completed_at = now
+
+
+def _cancel_active_executions_for_task(
+    db: Session,
+    task_id: int,
+    now: datetime,
+) -> None:
+    runs = (
+        db.query(ExecutionRun)
+        .filter(
+            ExecutionRun.task_id == task_id,
+            ExecutionRun.status.in_([
+                ExecutionStatus.PENDING,
+                ExecutionStatus.RUNNING,
+            ]),
+        )
+        .with_for_update()
+        .all()
+    )
+    for run in runs:
+        transition_execution(run, ExecutionStatus.CANCELLED)
+        run.completed_at = now
+        for step in run.steps:
+            if step.status in {
+                ExecutionStepStatus.PENDING,
+                ExecutionStepStatus.RUNNING,
+            }:
+                transition_execution_step(
+                    step,
+                    ExecutionStepStatus.CANCELLED,
+                )
+                step.completed_at = now

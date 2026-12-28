@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from app.models.user import User
     from app.models.task_assignment import TaskAssignment
     from app.models.reputation_review import ReputationReview
+    from app.models.execution import ExecutionRun
 
 
 class TaskStatus(enum.Enum):
@@ -93,4 +94,11 @@ class Task(Base):
     reviews: Mapped[list["ReputationReview"]] = relationship(
         "ReputationReview",
         back_populates="task",
+    )
+
+    execution_runs: Mapped[list["ExecutionRun"]] = relationship(
+        "ExecutionRun",
+        back_populates="task",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
