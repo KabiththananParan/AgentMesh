@@ -1,10 +1,11 @@
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_db, get_current_user
 from app.models.user import User
-from app.models.task import Task
+from app.models.task import Task, TaskStatus
 from app.models.agent import Agent, AgentStatus
 from app.models.task_assignment import TaskAssignment
 from app.schemas import (
@@ -13,6 +14,12 @@ from app.schemas import (
     TaskResponse,
     TaskAssignmentCreate,
 )
+
+from app.services.assignment_lifecycle import (
+    cancel_assignment_as_owner,
+    cancel_task_as_owner,
+)
+
 
 router = APIRouter()
 
@@ -176,7 +183,18 @@ def assign_agent_to_task(
             detail="Task not found.",
         )
 
-    # 2. Verify agent ownership and active status.
+    # 2. Prevent assignments to terminal tasks.
+    if task.status in {
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot assign agents to a terminal task.",
+        )
+
+    # 3. Verify agent ownership and active status.
     agent = (
         db.query(Agent)
         .options(
@@ -197,7 +215,7 @@ def assign_agent_to_task(
             detail="Active agent not found.",
         )
 
-    # 3. Validate required capabilities.
+    # 4. Validate required capabilities.
     agent_capabilities = {
         capability.capability
         for capability in agent.capabilities
@@ -217,7 +235,7 @@ def assign_agent_to_task(
             },
         )
 
-    # 4. Validate required permissions.
+    # 5. Validate required permissions.
     agent_permissions = {
         permission.permission
         for permission in agent.permissions
@@ -237,7 +255,7 @@ def assign_agent_to_task(
             },
         )
 
-    # 5. Prevent duplicate assignments.
+    # 6. Prevent duplicate assignments.
     existing_assignment = (
         db.query(TaskAssignment)
         .filter(
@@ -253,7 +271,7 @@ def assign_agent_to_task(
             detail="Agent is already assigned to this task.",
         )
 
-    # 6. Create assignment.
+    # 7. Create assignment.
     assignment = TaskAssignment(
         task_id=task.id,
         agent_id=agent.id,
@@ -272,7 +290,7 @@ def assign_agent_to_task(
             detail="Agent is already assigned to this task.",
         )
 
-    # 7. Return updated task with assignments.
+    # 8. Return updated task with assignments.
     updated_task = (
         db.query(Task)
         .options(selectinload(Task.assignments))
@@ -281,3 +299,81 @@ def assign_agent_to_task(
     )
 
     return updated_task
+
+
+@router.patch(
+    "/{task_id}/assignments/{assignment_id}/cancel",
+)
+def cancel_task_assignment(
+    task_id: int,
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        cancelled_assignment = cancel_assignment_as_owner(
+            db=db,
+            task_id=task_id,
+            assignment_id=assignment_id,
+            owner_id=current_user.id,
+        )
+
+        return {
+            "message": "Assignment cancelled successfully.",
+            "assignment_id": cancelled_assignment.id,
+            "task_id": cancelled_assignment.task_id,
+            "agent_id": cancelled_assignment.agent_id,
+            "status": cancelled_assignment.status.value,
+            "completed_at": cancelled_assignment.completed_at,
+        }
+
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assignment not found.",
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        )
+
+
+
+
+@router.patch(
+    "/{task_id}/cancel",
+)
+def cancel_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        cancelled_task = cancel_task_as_owner(
+            db=db,
+            task_id=task_id,
+            owner_id=current_user.id,
+        )
+
+        return {
+            "message": "Task cancelled successfully.",
+            "task_id": cancelled_task.id,
+            "status": cancelled_task.status.value,
+            "completed_at": cancelled_task.completed_at,
+        }
+
+    except LookupError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found.",
+        )
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        )
+
+
