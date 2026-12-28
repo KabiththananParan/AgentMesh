@@ -18,6 +18,16 @@ class TaskCreate(BaseModel):
     description: str
 
 
+class TaskUpdate(BaseModel):
+    """Schema for partially updating a task."""
+
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+    )
+    description: str | None = None
+
 class TaskAssignmentResponse(BaseModel):
     """Schema for an agent's task assignment."""
 
