@@ -1,7 +1,9 @@
 
 from app.database import SessionLocal
+from app.models.user import User
+from app.models.agent import Agent, AgentStatus
 from app.models.task import Task, TaskStatus
-from app.models.task_assignment import AssignmentStatus
+from app.models.task_assignment import TaskAssignment, AssignmentStatus
 from app.services.execution_context import create_agent_execution_context
 from app.services.assignment_lifecycle import update_assignment_as_agent
 
@@ -10,22 +12,45 @@ def test_rejected_assignment_keeps_task_available():
     db = SessionLocal()
 
     try:
-        task_id = 8
-        assignment_id = 7
+        user = db.query(User).filter(User.id == 1).first()
+        agent = db.query(Agent).filter(
+            Agent.owner_id == user.id,
+            Agent.status == AgentStatus.ACTIVE,
+        ).first()
+
+        assert user is not None
+        assert agent is not None
+
+        task = Task(
+            user_id=user.id,
+            title="Task reassignment test",
+            description="Temporary test task",
+            status=TaskStatus.PLANNING,
+        )
+        db.add(task)
+        db.flush()
+
+        assignment = TaskAssignment(
+            task_id=task.id,
+            agent_id=agent.id,
+            role="Test worker",
+            status=AssignmentStatus.ASSIGNED,
+        )
+        db.add(assignment)
+        db.commit()
 
         context = create_agent_execution_context(
             db=db,
-            assignment_id=assignment_id,
+            assignment_id=assignment.id,
         )
 
-        # Agent rejects the assignment.
         assignment = update_assignment_as_agent(
             db=db,
             context=context,
             new_status=AssignmentStatus.REJECTED,
         )
 
-        task = db.query(Task).filter(Task.id == task_id).first()
+        db.refresh(task)
 
         assert assignment.status == AssignmentStatus.REJECTED
         assert task.status == TaskStatus.PLANNING
@@ -35,6 +60,7 @@ def test_rejected_assignment_keeps_task_available():
         print(f"Task status: {task.status.value}")
 
     finally:
+        db.rollback()
         db.close()
 
 

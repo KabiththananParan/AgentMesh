@@ -18,6 +18,7 @@ from app.schemas import (
 from app.services.assignment_lifecycle import (
     cancel_assignment_as_owner,
     cancel_task_as_owner,
+    synchronize_task_status,
 )
 
 
@@ -40,9 +41,13 @@ def create_task(
         description=task_data.description,
     )
 
-    db.add(task)
-    db.commit()
-    db.refresh(task)
+    try:
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+    except Exception:
+        db.rollback()
+        raise
 
     return task
 
@@ -120,8 +125,12 @@ def update_task(
 
         setattr(task, field, value)
 
-    db.commit()
-    db.refresh(task)
+    try:
+        db.commit()
+        db.refresh(task)
+    except Exception:
+        db.rollback()
+        raise
 
     return task
 
@@ -150,8 +159,12 @@ def delete_task(
             detail="Task not found.",
         )
 
-    db.delete(task)
-    db.commit()
+    try:
+        db.delete(task)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return None
 
@@ -167,13 +180,14 @@ def assign_agent_to_task(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # 1. Verify task ownership.
+    # 1. Lock and verify the parent Task first.
     task = (
         db.query(Task)
         .filter(
             Task.id == task_id,
             Task.user_id == current_user.id,
         )
+        .with_for_update()
         .first()
     )
 
@@ -183,7 +197,7 @@ def assign_agent_to_task(
             detail="Task not found.",
         )
 
-    # 2. Prevent assignments to terminal tasks.
+    # 2. Prevent assignments to terminal Tasks.
     if task.status in {
         TaskStatus.COMPLETED,
         TaskStatus.FAILED,
@@ -271,17 +285,21 @@ def assign_agent_to_task(
             detail="Agent is already assigned to this task.",
         )
 
-    # 7. Create assignment.
+    # 7. Create the assignment and synchronize Task status.
     assignment = TaskAssignment(
         task_id=task.id,
         agent_id=agent.id,
         role=assignment_data.role,
     )
 
-    db.add(assignment)
-
     try:
+        db.add(assignment)
+        db.flush()
+
+        synchronize_task_status(db, task.id)
+
         db.commit()
+
     except IntegrityError:
         db.rollback()
 
@@ -290,7 +308,11 @@ def assign_agent_to_task(
             detail="Agent is already assigned to this task.",
         )
 
-    # 8. Return updated task with assignments.
+    except Exception:
+        db.rollback()
+        raise
+
+    # 8. Return the updated Task with assignments.
     updated_task = (
         db.query(Task)
         .options(selectinload(Task.assignments))
@@ -340,11 +362,7 @@ def cancel_task_assignment(
         )
 
 
-
-
-@router.patch(
-    "/{task_id}/cancel",
-)
+@router.patch("/{task_id}/cancel")
 def cancel_task(
     task_id: int,
     db: Session = Depends(get_db),
@@ -375,5 +393,3 @@ def cancel_task(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(error),
         )
-
-

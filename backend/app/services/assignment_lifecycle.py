@@ -56,6 +56,7 @@ def validate_assignment_transition(
         )
 
 
+
 def synchronize_task_status(
     db: Session,
     task_id: int,
@@ -72,7 +73,6 @@ def synchronize_task_status(
     if task is None:
         raise LookupError("Task not found.")
 
-    # Terminal Tasks cannot be changed by ordinary synchronization.
     if task.status in TERMINAL_TASK_STATUSES:
         return task
 
@@ -86,7 +86,6 @@ def synchronize_task_status(
         task.status = TaskStatus.PLANNING
         return task
 
-    # Rejected and individually cancelled assignments are excluded.
     eligible_assignments = [
         assignment
         for assignment in assignments
@@ -105,31 +104,31 @@ def synchronize_task_status(
         for assignment in eligible_assignments
     }
 
-    # All eligible assignments completed.
+    # Every eligible assignment has completed.
     if statuses == {AssignmentStatus.COMPLETED}:
         task.status = TaskStatus.COMPLETED
 
-    # All eligible assignments are terminal, with at least one failure.
+    # Every eligible assignment is terminal and at least one failed.
+    elif statuses.issubset({
+        AssignmentStatus.COMPLETED,
+        AssignmentStatus.FAILED,
+    }) and AssignmentStatus.FAILED in statuses:
+        task.status = TaskStatus.FAILED
+
+    # Execution has started, or previously started and is still active.
     elif (
-        statuses.issubset({
+        TaskStatus.IN_PROGRESS == task.status
+        or statuses.intersection({
+            AssignmentStatus.IN_PROGRESS,
             AssignmentStatus.COMPLETED,
             AssignmentStatus.FAILED,
         })
-        and AssignmentStatus.FAILED in statuses
     ):
-        task.status = TaskStatus.FAILED
-
-    # Execution has started, but not all assignments are terminal.
-    elif statuses.intersection({
-        AssignmentStatus.IN_PROGRESS,
-        AssignmentStatus.COMPLETED,
-    }):
         task.status = TaskStatus.IN_PROGRESS
 
     else:
         task.status = TaskStatus.PLANNING
 
-    # Record when the Task reaches a terminal execution outcome.
     if (
         task.status in {
             TaskStatus.COMPLETED,
@@ -142,6 +141,7 @@ def synchronize_task_status(
     return task
 
 
+
 def update_assignment_as_agent(
     db: Session,
     context: AgentExecutionContext,
@@ -149,6 +149,24 @@ def update_assignment_as_agent(
 ) -> TaskAssignment:
     """Update an assignment using a trusted internal agent context."""
 
+    # 1. Lock the parent Task first.
+    task = (
+        db.query(Task)
+        .filter(Task.id == context.task_id)
+        .with_for_update()
+        .first()
+    )
+
+    if task is None:
+        raise LookupError("Task not found.")
+
+    # 2. Prevent lifecycle updates on terminal Tasks.
+    if task.status in TERMINAL_TASK_STATUSES:
+        raise ValueError(
+            "Cannot update assignments belonging to a terminal task."
+        )
+
+    # 3. Lock the Assignment after locking its parent Task.
     assignment = (
         db.query(TaskAssignment)
         .filter(
@@ -165,26 +183,10 @@ def update_assignment_as_agent(
             "Agent execution context does not match the assignment."
         )
 
-    # Load and lock the parent Task.
-    task = (
-        db.query(Task)
-        .filter(Task.id == assignment.task_id)
-        .with_for_update()
-        .first()
-    )
-
-    if task is None:
-        raise LookupError("Task not found.")
-
-    # Prevent lifecycle updates on terminal Tasks.
-    if task.status in TERMINAL_TASK_STATUSES:
-        raise ValueError(
-            "Cannot update assignments belonging to a terminal task."
-        )
-
     if new_status == AssignmentStatus.CANCELLED:
         raise PermissionError("Agents cannot cancel assignments.")
 
+    # 4. Validate and update the Assignment.
     validate_assignment_transition(
         assignment.status,
         new_status,
@@ -199,12 +201,19 @@ def update_assignment_as_agent(
     }:
         assignment.completed_at = datetime.now(timezone.utc)
 
+    # 5. Synchronize parent Task.
     synchronize_task_status(db, assignment.task_id)
 
-    db.commit()
-    db.refresh(assignment)
+    # 6. Commit both changes together.
+    try:
+        db.commit()
+        db.refresh(assignment)
+    except Exception:
+        db.rollback()
+        raise
 
     return assignment
+
 
 
 def cancel_assignment_as_owner(
@@ -215,13 +224,32 @@ def cancel_assignment_as_owner(
 ) -> TaskAssignment:
     """Cancel an assignment when requested by its task owner."""
 
+    # 1. Lock and verify the parent Task first.
+    task = (
+        db.query(Task)
+        .filter(
+            Task.id == task_id,
+            Task.user_id == owner_id,
+        )
+        .with_for_update()
+        .first()
+    )
+
+    if task is None:
+        raise LookupError("Task not found.")
+
+    # 2. Prevent cancellation on terminal Tasks.
+    if task.status in TERMINAL_TASK_STATUSES:
+        raise ValueError(
+            "Cannot cancel assignments belonging to a terminal task."
+        )
+
+    # 3. Lock the Assignment after locking the parent Task.
     assignment = (
         db.query(TaskAssignment)
-        .join(Task, Task.id == TaskAssignment.task_id)
         .filter(
             TaskAssignment.id == assignment_id,
             TaskAssignment.task_id == task_id,
-            Task.user_id == owner_id,
         )
         .with_for_update()
         .first()
@@ -230,38 +258,28 @@ def cancel_assignment_as_owner(
     if assignment is None:
         raise LookupError("Assignment not found.")
 
-    # Lock and verify the parent Task.
-    task = (
-        db.query(Task)
-        .filter(Task.id == assignment.task_id)
-        .with_for_update()
-        .first()
-    )
-
-    if task is None:
-        raise LookupError("Task not found.")
-
-    # Prevent cancellation on terminal Tasks.
-    if task.status in TERMINAL_TASK_STATUSES:
-        raise ValueError(
-            "Cannot cancel assignments belonging to a terminal task."
-        )
-
+    # 4. Validate the transition.
     validate_assignment_transition(
         assignment.status,
         AssignmentStatus.CANCELLED,
     )
 
+    # 5. Update the Assignment.
     assignment.status = AssignmentStatus.CANCELLED
     assignment.completed_at = datetime.now(timezone.utc)
 
-    synchronize_task_status(db, assignment.task_id)
+    # 6. Synchronize the parent Task.
+    synchronize_task_status(db, task_id)
 
-    db.commit()
-    db.refresh(assignment)
+    # 7. Commit both changes together.
+    try:
+        db.commit()
+        db.refresh(assignment)
+    except Exception:
+        db.rollback()
+        raise
 
     return assignment
-
 
 
 def cancel_task_as_owner(
