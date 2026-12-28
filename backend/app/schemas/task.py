@@ -1,0 +1,50 @@
+
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models.task import TaskStatus
+from app.models.task_assignment import AssignmentStatus
+
+
+class TaskCreate(BaseModel):
+    """Schema for task creation requests."""
+
+    title: str = Field(
+        min_length=1,
+        max_length=255,
+    )
+
+    description: str
+
+
+class TaskAssignmentResponse(BaseModel):
+    """Schema for an agent's task assignment."""
+
+    id: int
+    agent_id: int
+    role: str
+    status: AssignmentStatus
+    assigned_at: datetime
+    completed_at: datetime | None
+
+    model_config = ConfigDict(
+        from_attributes=True,
+    )
+
+
+class TaskResponse(BaseModel):
+    """Schema for task data returned by the API."""
+
+    id: int
+    user_id: int
+    title: str
+    description: str
+    status: TaskStatus
+    created_at: datetime
+    completed_at: datetime | None
+    assignments: list[TaskAssignmentResponse]
+
+    model_config = ConfigDict(
+        from_attributes=True,
+    )

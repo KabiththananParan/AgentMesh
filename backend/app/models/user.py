@@ -17,6 +17,7 @@ from app.models.base import Base
 if TYPE_CHECKING:
     from app.models.agent import Agent
     from app.models.task import Task
+    from app.models.reputation_review import ReputationReview
 
 
 class UserRole(enum.Enum):
@@ -72,4 +73,18 @@ class User(Base):
     tasks: Mapped[list["Task"]] = relationship(
         "Task",
         back_populates="user",
+    )
+
+    # Reviews submitted by this user
+    submitted_reviews: Mapped[list["ReputationReview"]] = relationship(
+        "ReputationReview",
+        back_populates="reviewer",
+        foreign_keys="ReputationReview.reviewer_id",
+    )
+
+    # Reviews moderated by this user
+    moderated_reviews: Mapped[list["ReputationReview"]] = relationship(
+        "ReputationReview",
+        back_populates="moderator",
+        foreign_keys="ReputationReview.removed_by",
     )

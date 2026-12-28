@@ -1,7 +1,7 @@
 
-import sys
-from pathlib import Path
 from logging.config import fileConfig
+from pathlib import Path
+import sys
 
 from alembic import context
 from sqlalchemy import pool
@@ -20,18 +20,18 @@ if config.config_file_name is not None:
 # Import all models through the central registration module.
 from app.models import Base
 
-# Import the existing database configuration.
-from app.database import DATABASE_URL, engine
+# Import the existing database engine.
+from app.database import engine
 
 # SQLAlchemy metadata containing all registered models.
 target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
-    """Run migrations without creating a database connection."""
+    """Run migrations without an active database connection."""
 
     context.configure(
-        url=DATABASE_URL,
+        url=engine.url.render_as_string(hide_password=False),
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

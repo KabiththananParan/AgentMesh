@@ -7,7 +7,8 @@ from app.models.agent_capability import AgentCapability
 from app.models.agent_permission import AgentPermission
 from app.models.task import Task, TaskStatus
 from app.models.task_assignment import TaskAssignment, AssignmentStatus
-
+from app.models.reputation_review import ReputationReview
+from app.models.agent_reputation import AgentReputation
 
 __all__ = [
     "Base",
@@ -21,4 +22,6 @@ __all__ = [
     "TaskStatus",
     "TaskAssignment",
     "AssignmentStatus",
+    "ReputationReview",
+    "AgentReputation",
 ]

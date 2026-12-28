@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from app.models.agent_capability import AgentCapability
     from app.models.agent_permission import AgentPermission
     from app.models.task_assignment import TaskAssignment
+    from app.models.agent_reputation import AgentReputation
+    from app.models.reputation_review import ReputationReview
 
 
 class AgentStatus(enum.Enum):
@@ -93,4 +95,18 @@ class Agent(Base):
         "TaskAssignment",
         back_populates="agent",
         cascade="all, delete-orphan",
+    )
+
+    # One-to-one reputation summary
+    reputation: Mapped["AgentReputation | None"] = relationship(
+        "AgentReputation",
+        back_populates="agent",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+
+    # One-to-many reputation reviews
+    reviews: Mapped[list["ReputationReview"]] = relationship(
+        "ReputationReview",
+        back_populates="agent",
     )
