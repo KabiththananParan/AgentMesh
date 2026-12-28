@@ -1,5 +1,5 @@
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_db, get_current_user
@@ -7,7 +7,13 @@ from app.models.user import User
 from app.models.agent import Agent, AgentStatus
 from app.models.agent_capability import AgentCapability
 from app.models.agent_permission import AgentPermission
-from app.schemas import AgentCreate, AgentUpdate, AgentResponse, AgentDiscoveryResponse
+from app.schemas import (
+    AgentCreate,
+    AgentUpdate,
+    AgentResponse,
+    AgentDiscoveryResponse,
+)
+from app.services.agent_discovery import discover_and_rank_agents
 
 
 router = APIRouter()
@@ -67,31 +73,34 @@ def list_my_agents(
 
     return agents
 
+
 @router.get(
     "/discover",
     response_model=list[AgentDiscoveryResponse],
 )
 def discover_agents(
     capability: str | None = None,
+    required_capabilities: list[str] = Query(default=[]),
+    required_permissions: list[str] = Query(default=[]),
     db: Session = Depends(get_db),
 ):
-    query = (
-        db.query(Agent)
-        .options(
-            selectinload(Agent.capabilities),
-            selectinload(Agent.permissions),
-        )
-        .filter(Agent.status == AgentStatus.ACTIVE)
-    )
+    # Preserve backward compatibility with the old capability parameter.
+    capabilities = list(required_capabilities)
 
     if capability:
-        query = query.filter(
-            Agent.capabilities.any(
-                AgentCapability.capability == capability
-            )
-        )
+        capabilities.append(capability)
 
-    return query.all()
+    # Remove duplicate requirements.
+    capabilities = list(set(capabilities))
+    permissions = list(set(required_permissions))
+
+    agents = discover_and_rank_agents(
+        db=db,
+        required_capabilities=capabilities,
+        required_permissions=permissions,
+    )
+
+    return agents
 
 
 @router.get(

@@ -92,3 +92,16 @@ class AgentDiscoveryResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True,
     )
+    
+    
+
+class AgentDiscoveryRequest(BaseModel):
+    """Requirements used to discover suitable agents."""
+
+    required_capabilities: list[str] = Field(
+        default_factory=list,
+    )
+
+    required_permissions: list[str] = Field(
+        default_factory=list,
+    )
