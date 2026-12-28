@@ -3,6 +3,10 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_db, get_current_user
+from app.core.agent_vocabulary import (
+    AGENT_CAPABILITIES,
+    AGENT_PERMISSIONS,
+)
 from app.models.user import User
 from app.models.agent import Agent, AgentStatus
 from app.models.agent_capability import AgentCapability
@@ -29,6 +33,32 @@ def register_agent(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    invalid_capabilities = (
+        set(agent_data.capabilities) - AGENT_CAPABILITIES
+    )
+
+    invalid_permissions = (
+        set(agent_data.permissions) - AGENT_PERMISSIONS
+    )
+
+    if invalid_capabilities:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "Unsupported agent capabilities.",
+                "invalid_capabilities": sorted(invalid_capabilities),
+            },
+        )
+
+    if invalid_permissions:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "Unsupported agent permissions.",
+                "invalid_permissions": sorted(invalid_permissions),
+            },
+        )
+
     agent = Agent(
         owner_id=current_user.id,
         name=agent_data.name,
@@ -166,6 +196,38 @@ def update_agent(
         )
 
     update_data = agent_data.model_dump(exclude_unset=True)
+
+    # Validate updated capabilities.
+    if "capabilities" in update_data:
+        if update_data["capabilities"] is not None:
+            invalid_capabilities = (
+                set(update_data["capabilities"]) - AGENT_CAPABILITIES
+            )
+
+            if invalid_capabilities:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={
+                        "message": "Unsupported agent capabilities.",
+                        "invalid_capabilities": sorted(invalid_capabilities),
+                    },
+                )
+
+    # Validate updated permissions.
+    if "permissions" in update_data:
+        if update_data["permissions"] is not None:
+            invalid_permissions = (
+                set(update_data["permissions"]) - AGENT_PERMISSIONS
+            )
+
+            if invalid_permissions:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={
+                        "message": "Unsupported agent permissions.",
+                        "invalid_permissions": sorted(invalid_permissions),
+                    },
+                )
 
     if "name" in update_data:
         if update_data["name"] is None:

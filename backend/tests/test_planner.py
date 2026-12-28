@@ -1,0 +1,115 @@
+
+import pytest
+from unittest.mock import Mock, patch
+
+from app.schemas.planner import ExecutionPlan
+from app.services.planner import (
+    GroqPlannerProvider,
+    PlannerService,
+    PlannerOrchestrator,
+)
+
+
+def test_groq_generates_execution_plan():
+    planner = GroqPlannerProvider()
+
+    plan = planner.generate_plan(
+        "Analyze a CSV sales dataset and generate a monthly revenue report."
+    )
+
+    assert isinstance(plan, ExecutionPlan)
+    assert plan.objective
+    assert len(plan.steps) > 0
+    assert plan.expected_outcome
+
+    for step in plan.steps:
+        assert step.step_number >= 1
+        assert step.description
+
+
+def test_planner_service_creates_plan():
+    mock_provider = Mock()
+
+    expected_plan = ExecutionPlan(
+        objective="Analyze sales data",
+        steps=[
+            {
+                "step_number": 1,
+                "description": "Load sales dataset",
+                "required_capabilities": ["data_analysis"],
+                "required_permissions": ["read_files"],
+            }
+        ],
+        expected_outcome="Monthly sales report",
+    )
+
+    mock_provider.generate_plan.return_value = expected_plan
+
+    planner = PlannerService(provider=mock_provider)
+
+    result = planner.create_plan("  Analyze sales data  ")
+
+    assert result == expected_plan
+
+    mock_provider.generate_plan.assert_called_once_with(
+        "Analyze sales data"
+    )
+
+
+def test_planner_service_rejects_empty_objective():
+    mock_provider = Mock()
+
+    planner = PlannerService(provider=mock_provider)
+
+    with pytest.raises(ValueError, match="Objective cannot be empty."):
+        planner.create_plan("   ")
+
+    mock_provider.generate_plan.assert_not_called()
+
+
+@patch("app.services.planner_allocation.allocate_plan")
+def test_planner_orchestrator_generates_and_allocates(
+    mock_allocate,
+):
+    db = Mock()
+    mock_planner_service = Mock()
+
+    expected_plan = ExecutionPlan(
+        objective="Analyze sales data",
+        steps=[
+            {
+                "step_number": 1,
+                "description": "Analyze sales",
+                "required_capabilities": ["data_analysis"],
+                "required_permissions": ["read_files"],
+            }
+        ],
+        expected_outcome="Sales report",
+    )
+
+    expected_allocation = Mock()
+
+    mock_planner_service.create_plan.return_value = expected_plan
+    mock_allocate.return_value = expected_allocation
+
+    orchestrator = PlannerOrchestrator(
+        planner_service=mock_planner_service
+    )
+
+    result = orchestrator.generate_and_allocate(
+        db=db,
+        objective="Analyze sales data",
+        owner_id=1,
+    )
+
+    assert result == expected_allocation
+
+    mock_planner_service.create_plan.assert_called_once_with(
+        "Analyze sales data"
+    )
+
+    mock_allocate.assert_called_once_with(
+        db=db,
+        plan=expected_plan,
+        owner_id=1,
+    )
