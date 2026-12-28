@@ -45,6 +45,22 @@ class AgentCreate(BaseModel):
     )
 
 
+class AgentUpdate(BaseModel):
+    """Schema for partially updating an agent."""
+
+    name: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=100,
+    )
+
+    description: str | None = None
+
+    capabilities: list[str] | None = None
+
+    permissions: list[str] | None = None
+
+
 class AgentResponse(BaseModel):
     """Schema for agent data returned by the API."""
 

@@ -25,10 +25,11 @@ if TYPE_CHECKING:
     from app.models.reputation_review import ReputationReview
 
 
-class AgentStatus(enum.Enum):
+class AgentStatus(str, enum.Enum):
     ACTIVE = "active"
     INACTIVE = "inactive"
     SUSPENDED = "suspended"
+    DELETED = "deleted"
 
 
 class Agent(Base):

@@ -3,6 +3,7 @@ from app.schemas.user import UserCreate, UserResponse
 
 from app.schemas.agent import (
     AgentCreate,
+    AgentUpdate,
     AgentResponse,
     AgentCapabilityResponse,
     AgentPermissionResponse,
@@ -27,6 +28,7 @@ __all__ = [
     "UserCreate",
     "UserResponse",
     "AgentCreate",
+    "AgentUpdate",
     "AgentResponse",
     "AgentCapabilityResponse",
     "AgentPermissionResponse",
