@@ -7,7 +7,9 @@ from app.schemas.agent import (
     AgentResponse,
     AgentCapabilityResponse,
     AgentPermissionResponse,
+    AgentDiscoveryResponse
 )
+
 
 from app.schemas.task import (
     TaskCreate,
@@ -40,4 +42,5 @@ __all__ = [
     "AgentReputationResponse",
     "TokenResponse",
     "TokenData",
+    "AgentDiscoveryResponse",
 ]

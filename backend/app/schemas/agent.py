@@ -76,3 +76,19 @@ class AgentResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True,
     )
+
+
+class AgentDiscoveryResponse(BaseModel):
+    """Public schema for agent discovery."""
+
+    id: int
+    name: str
+    description: str | None
+    capabilities: list[AgentCapabilityResponse]
+    permissions: list[AgentPermissionResponse]
+    status: AgentStatus
+    created_at: datetime
+
+    model_config = ConfigDict(
+        from_attributes=True,
+    )

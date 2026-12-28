@@ -7,7 +7,7 @@ from app.models.user import User
 from app.models.agent import Agent, AgentStatus
 from app.models.agent_capability import AgentCapability
 from app.models.agent_permission import AgentPermission
-from app.schemas import AgentCreate, AgentUpdate, AgentResponse
+from app.schemas import AgentCreate, AgentUpdate, AgentResponse, AgentDiscoveryResponse
 
 
 router = APIRouter()
@@ -66,6 +66,32 @@ def list_my_agents(
     )
 
     return agents
+
+@router.get(
+    "/discover",
+    response_model=list[AgentDiscoveryResponse],
+)
+def discover_agents(
+    capability: str | None = None,
+    db: Session = Depends(get_db),
+):
+    query = (
+        db.query(Agent)
+        .options(
+            selectinload(Agent.capabilities),
+            selectinload(Agent.permissions),
+        )
+        .filter(Agent.status == AgentStatus.ACTIVE)
+    )
+
+    if capability:
+        query = query.filter(
+            Agent.capabilities.any(
+                AgentCapability.capability == capability
+            )
+        )
+
+    return query.all()
 
 
 @router.get(
