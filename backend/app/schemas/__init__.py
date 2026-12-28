@@ -1,3 +1,4 @@
+
 from app.schemas.user import UserCreate, UserResponse
 
 from app.schemas.agent import (
@@ -13,6 +14,7 @@ from app.schemas.task import (
     TaskCreate,
     TaskUpdate,
     TaskAssignmentCreate,
+    TaskAutomaticAssignmentCreate,
     TaskResponse,
     TaskAssignmentResponse,
 )
@@ -37,6 +39,7 @@ __all__ = [
     "TaskCreate",
     "TaskUpdate",
     "TaskAssignmentCreate",
+    "TaskAutomaticAssignmentCreate",
     "TaskResponse",
     "TaskAssignmentResponse",
     "ReputationReviewCreate",

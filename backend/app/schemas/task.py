@@ -68,3 +68,13 @@ class TaskAssignmentCreate(BaseModel):
     role: str = Field(min_length=1, max_length=100)
     required_capabilities: list[str] = Field(default_factory=list)
     required_permissions: list[str] = Field(default_factory=list)
+    
+    
+    
+
+class TaskAutomaticAssignmentCreate(BaseModel):
+    """Schema for automatically selecting an agent for a task."""
+
+    role: str = Field(min_length=1, max_length=100)
+    required_capabilities: list[str] = Field(default_factory=list)
+    required_permissions: list[str] = Field(default_factory=list)

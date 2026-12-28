@@ -13,7 +13,10 @@ from app.schemas import (
     TaskUpdate,
     TaskResponse,
     TaskAssignmentCreate,
+    TaskAutomaticAssignmentCreate,
 )
+
+from app.services.agent_selection import select_best_agent
 
 from app.services.assignment_lifecycle import (
     cancel_assignment_as_owner,
@@ -393,3 +396,113 @@ def cancel_task(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(error),
         )
+
+
+
+@router.post(
+    "/{task_id}/assignments/automatic",
+    response_model=TaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def automatically_assign_agent_to_task(
+    task_id: int,
+    assignment_data: TaskAutomaticAssignmentCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # 1. Lock and verify the parent Task first.
+    task = (
+        db.query(Task)
+        .filter(
+            Task.id == task_id,
+            Task.user_id == current_user.id,
+        )
+        .with_for_update()
+        .first()
+    )
+
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found.",
+        )
+
+    # 2. Prevent assignments to terminal Tasks.
+    if task.status in {
+        TaskStatus.COMPLETED,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELLED,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot assign agents to a terminal task.",
+        )
+
+    # 3. Automatically select the highest-ranked eligible agent.
+    agent = select_best_agent(
+        db=db,
+        required_capabilities=assignment_data.required_capabilities,
+        required_permissions=assignment_data.required_permissions,
+        owner_id=current_user.id,
+    )
+
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No eligible agent found for this task.",
+        )
+
+    # 4. Prevent duplicate assignments.
+    existing_assignment = (
+        db.query(TaskAssignment)
+        .filter(
+            TaskAssignment.task_id == task.id,
+            TaskAssignment.agent_id == agent.id,
+        )
+        .first()
+    )
+
+    if existing_assignment is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Selected agent is already assigned to this task.",
+        )
+
+    # 5. Create the assignment and synchronize Task status.
+    assignment = TaskAssignment(
+        task_id=task.id,
+        agent_id=agent.id,
+        role=assignment_data.role,
+    )
+
+    try:
+        db.add(assignment)
+        db.flush()
+
+        synchronize_task_status(db, task.id)
+
+        db.commit()
+
+    except IntegrityError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Agent is already assigned to this task.",
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # 6. Return the updated Task with assignments.
+    updated_task = (
+        db.query(Task)
+        .options(selectinload(Task.assignments))
+        .filter(Task.id == task.id)
+        .first()
+    )
+
+    return updated_task
+
+

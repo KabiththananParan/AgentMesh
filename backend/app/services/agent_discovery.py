@@ -8,19 +8,26 @@ def discover_suitable_agents(
     db: Session,
     required_capabilities: list[str] | None = None,
     required_permissions: list[str] | None = None,
+    owner_id: int | None = None,
 ) -> list[Agent]:
     required_capabilities = set(required_capabilities or [])
     required_permissions = set(required_permissions or [])
 
-    agents = (
+    query = (
         db.query(Agent)
         .options(
             selectinload(Agent.capabilities),
             selectinload(Agent.permissions),
+            selectinload(Agent.reputation),
         )
         .filter(Agent.status == AgentStatus.ACTIVE)
-        .all()
     )
+
+    # Restrict discovery to agents owned by a specific user.
+    if owner_id is not None:
+        query = query.filter(Agent.owner_id == owner_id)
+
+    agents = query.all()
 
     suitable_agents = []
 
@@ -43,7 +50,6 @@ def discover_suitable_agents(
     return suitable_agents
 
 
-
 def rank_agents(
     agents: list[Agent],
     required_capabilities: list[str] | None = None,
@@ -53,6 +59,16 @@ def rank_agents(
     return sorted(
         agents,
         key=lambda agent: (
+            -float(
+                agent.reputation.score
+                if agent.reputation
+                else 0
+            ),
+            -(
+                agent.reputation.total_reviews
+                if agent.reputation
+                else 0
+            ),
             -len({
                 item.capability for item in agent.capabilities
             } - required_capabilities),
@@ -61,17 +77,17 @@ def rank_agents(
     )
 
 
-
-
 def discover_and_rank_agents(
     db: Session,
     required_capabilities: list[str] | None = None,
     required_permissions: list[str] | None = None,
+    owner_id: int | None = None,
 ) -> list[Agent]:
     agents = discover_suitable_agents(
         db=db,
         required_capabilities=required_capabilities,
         required_permissions=required_permissions,
+        owner_id=owner_id,
     )
 
     return rank_agents(
