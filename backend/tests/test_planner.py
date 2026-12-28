@@ -127,6 +127,23 @@ def test_csv_highest_selling_product_plan_is_two_supported_steps():
     provider.generate_plan.assert_not_called()
 
 
+def test_highest_selling_product_plan_does_not_require_groq_credentials(
+    monkeypatch,
+):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    planner = PlannerService(provider=GroqPlannerProvider())
+
+    plan = planner.create_plan(
+        "Analyze this CSV, identify the highest-selling product, "
+        "and generate a report."
+    )
+
+    assert [step.runtime_operation for step in plan.steps] == [
+        "analyze_csv",
+        "generate_report",
+    ]
+
+
 @patch("app.services.planner_allocation.allocate_plan")
 def test_planner_orchestrator_generates_and_allocates(
     mock_allocate,

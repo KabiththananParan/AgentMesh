@@ -26,18 +26,13 @@ class GroqPlannerProvider:
     """Groq implementation of the AgentMesh planner provider."""
 
     def __init__(self):
-        api_key = os.getenv("GROQ_API_KEY")
-
-        if not api_key:
-            raise ValueError("GROQ_API_KEY is not configured.")
-
-        self.client = Groq(api_key=api_key)
+        self.client: Groq | None = None
         self.model = "openai/gpt-oss-120b"
 
     def generate_plan(self, objective: str) -> ExecutionPlan:
         """Generate and validate an execution plan using Groq."""
 
-        response = self.client.chat.completions.create(
+        response = self._get_client().chat.completions.create(
             model=self.model,
             messages=[
                 {
@@ -104,6 +99,14 @@ class GroqPlannerProvider:
             raise ValueError("Groq returned an empty execution plan.")
 
         return ExecutionPlan.model_validate_json(plan_data)
+
+    def _get_client(self) -> Groq:
+        if self.client is None:
+            api_key = os.getenv("GROQ_API_KEY")
+            if not api_key:
+                raise ValueError("GROQ_API_KEY is not configured.")
+            self.client = Groq(api_key=api_key)
+        return self.client
 
 
 class PlannerService:

@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event, Lock
 import time
 
@@ -921,6 +922,36 @@ def test_http_executor_sends_authenticated_idempotent_request():
     assert result.output == {"report": "ready"}
 
 
+def test_http_executor_marks_timeout_as_an_unknown_outcome():
+    def time_out(request):
+        raise httpx.ReadTimeout("runtime request timed out", request=request)
+
+    executor = HttpAgentExecutor(
+        runtime_url="https://runtime.example/v1",
+        api_key="runtime-token",
+        timeout_seconds=0.1,
+        transport=httpx.MockTransport(time_out),
+    )
+
+    with pytest.raises(AgentExecutionError) as raised:
+        executor.execute(
+            AgentExecutionRequest(
+                execution_id=1,
+                execution_step_id=2,
+                agent_id=3,
+                task_id=4,
+                description="Call the external runtime",
+                input_context={},
+                required_capabilities=[],
+                required_permissions=[],
+                idempotency_key="timeout-step-key",
+            )
+        )
+
+    assert raised.value.retryable is True
+    assert raised.value.outcome_unknown is True
+
+
 def test_http_executor_fails_closed_without_runtime(monkeypatch):
     monkeypatch.setattr(settings, "agent_runtime_url", None)
     monkeypatch.setattr(settings, "agent_runtime_api_key", None)
@@ -1446,6 +1477,128 @@ def test_planner_endpoint_queues_plan_for_local_runtime(
         assert "Total amount: 50" in report_step.output["report"]
     finally:
         worker_session.close()
+
+
+def test_phase9_planner_worker_trust_workflow_without_groq(
+    db,
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "agent_runtime_provider", "local")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    owner = create_user(db, "phase9_workflow_owner")
+
+    def register_agent(client, name, capability, permission):
+        response = client.post(
+            "/api/v1/agents/register",
+            json={
+                "name": name,
+                "description": f"Phase 9 {name.lower()}",
+                "capabilities": [capability],
+                "permissions": [permission],
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: owner
+    try:
+        with TestClient(app) as client:
+            analyst = register_agent(
+                client,
+                "Phase 9 Sales Analyst",
+                "data_analysis",
+                "process_data",
+            )
+            reporter = register_agent(
+                client,
+                "Phase 9 Report Writer",
+                "report_generation",
+                "generate_reports",
+            )
+            csv_data = (
+                Path(__file__).parent
+                .joinpath("fixtures", "phase9_sales.csv")
+                .read_text(encoding="utf-8")
+            )
+            submitted = client.post(
+                "/api/v1/planner/generate-allocate-and-execute",
+                json={
+                    "objective": (
+                        "Analyze CSV sales by product, identify the "
+                        "highest-selling product, and generate a report."
+                    ),
+                    "input_context": {"csv_data": csv_data},
+                },
+            )
+
+            assert submitted.status_code == 202, submitted.text
+            queued = submitted.json()
+            assert queued["status"] == "pending"
+            assert [step["runtime_operation"] for step in queued["steps"]] == [
+                "analyze_csv",
+                "generate_report",
+            ]
+            assert [step["agent_id"] for step in queued["steps"]] == [
+                analyst["id"],
+                reporter["id"],
+            ]
+
+            worker_session = sessionmaker(
+                autocommit=False,
+                autoflush=False,
+                bind=db.get_bind(),
+            )()
+            try:
+                worker = ExecutionService(worker_session)
+                assert worker.run_next_pending_execution()
+                run = worker.get_execution(queued["id"], owner.id)
+                assert run.status is ExecutionStatus.COMPLETED
+                analysis, report = run.steps
+                assert analysis.output["total"] == "10600"
+                assert analysis.output["average"] == "2120"
+                assert analysis.output["highest_selling_product"] == {
+                    "product": "Laptop",
+                    "total": "8000",
+                }
+                assert report.input_context["dependency_outputs"]["1"] == (
+                    analysis.output
+                )
+                assert (
+                    "Highest-selling product: Laptop (8000)"
+                    in report.output["report"]
+                )
+                assert run.task.status is TaskStatus.COMPLETED
+            finally:
+                worker_session.close()
+
+            for agent in (analyst, reporter):
+                reputation = client.get(
+                    f"/api/v1/reputation/agents/{agent['id']}"
+                )
+                assert reputation.status_code == 200
+                assert reputation.json()["successful_tasks"] == 1
+                assert reputation.json()["trust_score"] == "100.00"
+                outcomes = client.get(
+                    f"/api/v1/reputation/agents/{agent['id']}/outcomes"
+                )
+                assert outcomes.status_code == 200
+                assert outcomes.json()[0]["succeeded"] is True
+
+            discovered = client.get(
+                "/api/v1/agents/discover",
+                params={
+                    "required_capabilities": "data_analysis",
+                    "required_permissions": "process_data",
+                },
+            )
+            assert discovered.status_code == 200
+            assert discovered.json()[0]["trust_score"] == 100.0
+            events = client.get("/api/v1/security/events")
+            assert events.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
 
 
 def test_planner_allocation_then_execution_submission_preserves_task(

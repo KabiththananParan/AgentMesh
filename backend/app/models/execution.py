@@ -57,6 +57,11 @@ class ExecutionRun(Base):
     __table_args__ = (
         Index("ix_execution_runs_owner_created", "owner_id", "created_at"),
         Index("ix_execution_runs_status", "status"),
+        Index(
+            "ix_execution_runs_status_lease",
+            "status",
+            "lease_expires_at",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -146,6 +151,12 @@ class ExecutionStep(Base):
             name="uq_execution_step_number",
         ),
         Index("ix_execution_steps_execution_status", "execution_id", "status"),
+        Index(
+            "ix_execution_steps_execution_status_lease",
+            "execution_id",
+            "status",
+            "lease_expires_at",
+        ),
         Index("ix_execution_steps_assignment_id", "task_assignment_id"),
     )
 
