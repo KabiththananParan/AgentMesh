@@ -26,6 +26,7 @@ class UserRole(enum.Enum):
     USER = "user"
 
 
+
 class User(Base):
     __tablename__ = "users"
 
@@ -45,6 +46,11 @@ class User(Base):
         unique=True,
         nullable=False,
         index=True,
+    )
+
+    hashed_password: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
     )
 
     role: Mapped[UserRole] = mapped_column(
@@ -75,14 +81,12 @@ class User(Base):
         back_populates="user",
     )
 
-    # Reviews submitted by this user
     submitted_reviews: Mapped[list["ReputationReview"]] = relationship(
         "ReputationReview",
         back_populates="reviewer",
         foreign_keys="ReputationReview.reviewer_id",
     )
 
-    # Reviews moderated by this user
     moderated_reviews: Mapped[list["ReputationReview"]] = relationship(
         "ReputationReview",
         back_populates="moderator",
