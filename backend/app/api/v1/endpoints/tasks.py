@@ -1,12 +1,18 @@
-
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_db, get_current_user
 from app.models.user import User
 from app.models.task import Task
-from app.schemas import TaskCreate, TaskUpdate, TaskResponse
-
+from app.models.agent import Agent, AgentStatus
+from app.models.task_assignment import TaskAssignment
+from app.schemas import (
+    TaskCreate,
+    TaskUpdate,
+    TaskResponse,
+    TaskAssignmentCreate,
+)
 
 router = APIRouter()
 
@@ -34,32 +40,22 @@ def create_task(
     return task
 
 
-@router.get(
-    "/",
-    response_model=list[TaskResponse],
-)
+@router.get("/", response_model=list[TaskResponse])
 def list_my_tasks(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     tasks = (
         db.query(Task)
-        .options(
-            selectinload(Task.assignments),
-        )
-        .filter(
-            Task.user_id == current_user.id,
-        )
+        .options(selectinload(Task.assignments))
+        .filter(Task.user_id == current_user.id)
         .all()
     )
 
     return tasks
 
 
-@router.get(
-    "/{task_id}",
-    response_model=TaskResponse,
-)
+@router.get("/{task_id}", response_model=TaskResponse)
 def get_task(
     task_id: int,
     db: Session = Depends(get_db),
@@ -67,9 +63,7 @@ def get_task(
 ):
     task = (
         db.query(Task)
-        .options(
-            selectinload(Task.assignments),
-        )
+        .options(selectinload(Task.assignments))
         .filter(
             Task.id == task_id,
             Task.user_id == current_user.id,
@@ -86,10 +80,7 @@ def get_task(
     return task
 
 
-@router.patch(
-    "/{task_id}",
-    response_model=TaskResponse,
-)
+@router.patch("/{task_id}", response_model=TaskResponse)
 def update_task(
     task_id: int,
     task_data: TaskUpdate,
@@ -98,9 +89,6 @@ def update_task(
 ):
     task = (
         db.query(Task)
-        .options(
-            selectinload(Task.assignments),
-        )
         .filter(
             Task.id == task_id,
             Task.user_id == current_user.id,
@@ -116,23 +104,14 @@ def update_task(
 
     update_data = task_data.model_dump(exclude_unset=True)
 
-    if "title" in update_data:
-        if update_data["title"] is None:
+    for field, value in update_data.items():
+        if value is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Task title cannot be null.",
+                detail=f"{field} cannot be null.",
             )
 
-        task.title = update_data["title"]
-
-    if "description" in update_data:
-        if update_data["description"] is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Task description cannot be null.",
-            )
-
-        task.description = update_data["description"]
+        setattr(task, field, value)
 
     db.commit()
     db.refresh(task)
@@ -168,3 +147,137 @@ def delete_task(
     db.commit()
 
     return None
+
+
+@router.post(
+    "/{task_id}/assignments",
+    response_model=TaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def assign_agent_to_task(
+    task_id: int,
+    assignment_data: TaskAssignmentCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # 1. Verify task ownership.
+    task = (
+        db.query(Task)
+        .filter(
+            Task.id == task_id,
+            Task.user_id == current_user.id,
+        )
+        .first()
+    )
+
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found.",
+        )
+
+    # 2. Verify agent ownership and active status.
+    agent = (
+        db.query(Agent)
+        .options(
+            selectinload(Agent.capabilities),
+            selectinload(Agent.permissions),
+        )
+        .filter(
+            Agent.id == assignment_data.agent_id,
+            Agent.owner_id == current_user.id,
+            Agent.status == AgentStatus.ACTIVE,
+        )
+        .first()
+    )
+
+    if agent is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active agent not found.",
+        )
+
+    # 3. Validate required capabilities.
+    agent_capabilities = {
+        capability.capability
+        for capability in agent.capabilities
+    }
+
+    missing_capabilities = (
+        set(assignment_data.required_capabilities)
+        - agent_capabilities
+    )
+
+    if missing_capabilities:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "message": "Agent does not have all required capabilities.",
+                "missing_capabilities": sorted(missing_capabilities),
+            },
+        )
+
+    # 4. Validate required permissions.
+    agent_permissions = {
+        permission.permission
+        for permission in agent.permissions
+    }
+
+    missing_permissions = (
+        set(assignment_data.required_permissions)
+        - agent_permissions
+    )
+
+    if missing_permissions:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "message": "Agent does not have all required permissions.",
+                "missing_permissions": sorted(missing_permissions),
+            },
+        )
+
+    # 5. Prevent duplicate assignments.
+    existing_assignment = (
+        db.query(TaskAssignment)
+        .filter(
+            TaskAssignment.task_id == task.id,
+            TaskAssignment.agent_id == agent.id,
+        )
+        .first()
+    )
+
+    if existing_assignment is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Agent is already assigned to this task.",
+        )
+
+    # 6. Create assignment.
+    assignment = TaskAssignment(
+        task_id=task.id,
+        agent_id=agent.id,
+        role=assignment_data.role,
+    )
+
+    db.add(assignment)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Agent is already assigned to this task.",
+        )
+
+    # 7. Return updated task with assignments.
+    updated_task = (
+        db.query(Task)
+        .options(selectinload(Task.assignments))
+        .filter(Task.id == task.id)
+        .first()
+    )
+
+    return updated_task

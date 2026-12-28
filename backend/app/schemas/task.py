@@ -58,3 +58,13 @@ class TaskResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True,
     )
+
+
+
+class TaskAssignmentCreate(BaseModel):
+    """Schema for creating an agent task assignment."""
+
+    agent_id: int
+    role: str = Field(min_length=1, max_length=100)
+    required_capabilities: list[str] = Field(default_factory=list)
+    required_permissions: list[str] = Field(default_factory=list)
